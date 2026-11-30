@@ -47,7 +47,8 @@ Then every tab works the same way:
 - **Safe when memory runs low**: each agent runs in a systemd scope of its own,
   so the system's out-of-memory killer takes one tab, not tabit with all of
   them. Before it gets there, tabit puts the idle AI tab used longest ago to
-  sleep; open it and it goes on with the same conversation.
+  sleep; open it, or send it a message from Tabit Chat, and it goes on with
+  the same conversation.
 - **Two side by side**: pin any tab to a right pane.
 - **Remembered**: the next start brings back the same tabs. tmux-backed agents
   are reattached in the middle of what they were doing.

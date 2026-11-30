@@ -6695,6 +6695,9 @@ if (data !== null) {{
             return
         if getattr(row, "_asleep", False):
             self._ai_mark_asleep(row)      # put to sleep for memory: it comes back
+            if getattr(row, "_wake_on_exit", False) is True:
+                row._wake_on_exit = False  # a chat line came while it went
+                self._ai_wake(row)
             self._save_sessions_soon()
             return
         row.dead = True
@@ -7783,6 +7786,8 @@ if (data !== null) {{
             row._agent_esc_at = time.time()
 
     def _on_ai_term_key(self, _term, event, row):
+        if not event.is_modifier:
+            row._tg_box_back = None # typed here: the box is the user's now (_tg_paste)
         ctrl = event.state & Gdk.ModifierType.CONTROL_MASK
         shift = event.state & Gdk.ModifierType.SHIFT_MASK
         if event.state & Gdk.ModifierType.MOD1_MASK:
@@ -8454,9 +8459,72 @@ if (data !== null) {{
 
     # Measured on a Claude tab: 0.1 s after the paste is enough.
     _TG_ENTER_MS = 300
+    _TG_CLEAR_MS = 150
+    # a tab still working this long after the Esc was not stopped by it
+    _TG_BOX_STALE = 8
 
     def _tg_paste(self, row, text):
         self._tmux_unscroll(row)
+        at = getattr(row, "_tg_box_back", None)
+        if isinstance(at, float):
+            # Esc from the chat or the phone before Claude answers puts that
+            # message back in Claude's box, and the next one would be added
+            # to it. One Ctrl+C empties the box; on an empty box it only
+            # shows "Press Ctrl-C again to exit". In a turn that still runs
+            # it would stop the turn: not then. The paste comes a moment
+            # later, so Claude reads the Ctrl+C on its own.
+            row._tg_box_back = None
+            as_ = self._agent_status_mod()
+            tail = self._term_tail_text(row.term, max_lines=self._AGENT_TAIL_LINES) or ""
+            busy = as_ is not None and as_.bottom_live_busy(tail)
+            # a Stop with a line queued: Claude sends that one at once, and
+            # its turn runs (a reply streaming in shows no busy line); the
+            # box is empty then
+            if (not busy and self._claude_box_text(tail)
+                    and (getattr(row, "agent_status", None) != "working"
+                         or time.monotonic() - at < self._TG_BOX_STALE)):
+                row.term.feed_child(b"\x03")
+                GLib.timeout_add(self._TG_CLEAR_MS, self._tg_paste_late, row, text)
+                return False
+        self._tg_paste_now(row, text)
+        return False
+
+    @staticmethod
+    def _claude_box_text(tail):
+        """What Claude's message box holds on this screen: the text after
+        the last ❯ (the lines above it are the conversation; a long
+        message goes on below it). The screen text ends in blank rows when
+        the pane is taller than the chat. Faint guesses read as text too."""
+        lines = tail.rstrip().splitlines()
+        # as screen_suggestion finds it: a rule, then the prompt line; a
+        # menu (❯ 1. Yes) has no rule right above, a quoted ❯ neither
+        at = next((i for i in range(len(lines) - 1, 0, -1)
+                   if lines[i].startswith("❯") and "──" in lines[i - 1]), None)
+        if at is None:
+            return ""
+        got = []
+        for n, line in enumerate(lines[at:]):
+            if n and "──" in line:
+                break
+            got.append((line[1:] if n == 0 else line).replace("\xa0", " ").strip())
+        return "\n".join(x for x in got if x)
+
+    def _tg_paste_late(self, row, text):
+        """The paste after the Ctrl+C. Never a second Ctrl+C: two close
+        together quit Claude. A tab gone meanwhile, or a paste that fails,
+        ends the wait so the next text is not stuck behind it."""
+        try:
+            if getattr(row, "dead", False) is True or getattr(row, "_asleep", False) is True:
+                row._tg_typing = None
+            else:
+                self._tmux_unscroll(row)
+                self._tg_paste_now(row, text)
+        except Exception as e:
+            row._tg_typing = None
+            print(f"[tabit] paste into a tab: {e!r}", file=sys.stderr)
+        return False
+
+    def _tg_paste_now(self, row, text):
         text = self._tg_safe_text(text)
         if (re.search(r"(?:^|\s)@\S*\Z", text.rstrip("\n"))
                 and self._chat_cli_of(row) in ("grok", "agy")):
@@ -9241,6 +9309,8 @@ if (data !== null) {{
         out no longer read as blocked by the time the reply landed.
         """
         bad = self._tg_row_trouble(row)
+        if bad is None and self._ai_waking(row):
+            bad = "that tab is waking up: send it again in a moment"
         if bad is not None:
             return bad
         if not self._tg_safe_text(text).strip():
@@ -10054,6 +10124,8 @@ if (data !== null) {{
         row._agent_bg = bg
         prev_status = getattr(row, "agent_status", None)
         row.agent_status = status
+        if status == "working" and prev_status != "working":
+            row._tg_box_back = None         # a turn began: the box went with it (_tg_paste)
         if status in ("working", "blocked"):
             row._last_busy = time.time()    # which tab sleeps first
         if notify:
@@ -10229,7 +10301,10 @@ if (data !== null) {{
             return
         self._start_tab_dwell(row)  # only real tab switches reach here
         if getattr(row, "_asleep", False):
-            self._ai_wake(row)
+            if getattr(row, "dead", False):
+                self._ai_wake(row)
+            else:
+                row._wake_on_exit = True    # still on its way to sleep
         # Which pane receives this tab: keyboard nav sets _nav_pane; otherwise
         # follow current focus when split (right focus → update right, etc.).
         nav_pane = getattr(self, "_nav_pane", None)
@@ -13528,6 +13603,7 @@ if (data !== null) {{
             if not text or len(text) > 2000:
                 return 400, {"error": "text must be 1..2000 characters"}
             self._tmux_unscroll(row)
+            row._tg_box_back = None         # the box holds what was typed here: keep it
             row.term.feed_child(text.encode("utf-8"))
         else:
             name = body.get("key")
@@ -13536,6 +13612,13 @@ if (data !== null) {{
                 return 400, {"error": "unknown key"}
             if name in ("esc", "ctrl-c"):
                 self._agent_note_interrupt(row)
+            if (name == "esc" and self._chat_cli_of(row) == "claude"
+                    and getattr(row, "agent_status", None) == "working"):
+                row._tg_box_back = time.monotonic()     # see _tg_paste
+            elif name != "esc":
+                # Ctrl+C emptied the box (a second one soon would quit);
+                # other keys: the user works in the box now
+                row._tg_box_back = None
             self._tmux_unscroll(row)
             if not (name in self._REMOTE_ARROWS
                     and self._press_key(row.term, self._REMOTE_ARROWS[name])):
@@ -14004,6 +14087,8 @@ if (data !== null) {{
                     return 404, {"error": "that is not an AI tab"}
                 if getattr(row, "dead", False):
                     self._ai_wake(row)
+                elif getattr(row, "_asleep", False):
+                    row._wake_on_exit = True    # still on its way to sleep: wakes once it has
                 return 200, {"ok": True}
             return 404, {"error": "unknown action"}
         def from_chat():
@@ -14034,7 +14119,11 @@ if (data !== null) {{
                 return (404, {"error": "that is not an AI tab"}) if acts else \
                     {"error": "that is not an AI tab"}
             status = "exited" if getattr(row, "dead", False) else \
+                "unknown" if getattr(row, "_asleep", False) else \
                 getattr(row, "agent_status", None) or "unknown"
+            waking = status in ("idle", "ready", "unknown") and self._ai_waking(row)
+            if waking:
+                status = "unknown"          # a menu it shows (login, trust) still counts
             if not acts:
                 cli = self._chat_cli_of(row)
                 info = {"title": getattr(row, "title_text", "") or tab_id,
@@ -14047,13 +14136,19 @@ if (data !== null) {{
                                     getattr(row, "pid", None))
                 if status == "background":
                     info["bg"] = self._agent_hook_bg(row)    # which work still runs
+                if getattr(row, "_asleep", False):
+                    info["asleep"] = True                   # a chat line wakes it
                 term = getattr(row, "term", None)
+                if waking:
+                    info["waking"] = True   # the chat holds its lines meanwhile
                 if (status == "blocked" or screen) and term is not None and self._remote_send_on:
                     # the menu the tab waits on, so the chat can show it (typing switch: as the screen)
                     info["screen"] = self._term_tail_text(term, 60).rstrip().splitlines()[-40:]
                 return info
             if key is not None:
                 return self._remote_act(tab_id, "key", {"key": key})
+            if waking and text is not None:
+                return 409, {"error": "that tab is waking up: wait a moment"}
             if status == "blocked" or (status == "working" and not queue):
                 return 409, {"error": "that tab is %s: %s" % (
                     "asking something" if status == "blocked" else "busy",
@@ -14261,7 +14356,10 @@ if (data !== null) {{
                 return
             # what the user must still do, found again on each try
             self._remote_pending = None
-            problem = self._tailscale_prepare(srv)
+            try:
+                problem = self._tailscale_prepare(srv)
+            except Exception as e:          # tailscaled half up: a minute may fix it
+                problem = f"retry:Tailscale setup: {e or type(e).__name__}"
             if problem:
                 retry = problem.startswith("retry:")
                 GLib.idle_add(self._remote_fail, srv, problem.removeprefix("retry:"), retry)
@@ -14270,12 +14368,11 @@ if (data !== null) {{
                 return
             try:
                 # who may look: this login only, not everyone on the tailnet
-                st = json.loads(subprocess.run(
+                owner = self._tailscale_owner(json.loads(subprocess.run(
                     ["tailscale", "status", "--json"], stdin=subprocess.DEVNULL,
-                    capture_output=True, text=True, timeout=10).stdout or "{}")
-                me = st.get("Self", {}).get("UserID")
-                owner = st.get("User", {}).get(str(me), {}).get("LoginName")
+                    capture_output=True, text=True, timeout=10).stdout or "{}"))
                 if not owner:
+                    # also just after tailscaled starts: a retry in a minute
                     raise RuntimeError("Tailscale is not logged in here")
                 handler.owner = owner
                 # one mapping for the whole site: https://<host>.ts.net/ -> socket
@@ -14312,9 +14409,8 @@ if (data !== null) {{
                 out = ("Enable Serve in the browser page that opened ("
                        + link + "), tabit retries in a minute") if link \
                     else "tailscale serve did not answer"
-            except (OSError, ValueError, RuntimeError,
-                    subprocess.SubprocessError) as e:
-                ok, url, out = False, "", str(e)
+            except Exception as e:          # never left serving with no owner: retry
+                ok, url, out = False, "", str(e) or type(e).__name__
             GLib.idle_add(self._remote_published, srv, ok, url, out)
 
         self._remote_ts(publish)
@@ -14376,6 +14472,16 @@ if (data !== null) {{
             else:
                 others.append(acct)
         return current, others
+
+    @staticmethod
+    def _tailscale_owner(st):
+        """The login of this computer's Tailscale user, from `tailscale
+        status --json`, or None. Just after tailscaled starts its "User"
+        is null, and the owner is not known yet."""
+        if not isinstance(st, dict):
+            return None
+        me = (st.get("Self") or {}).get("UserID")
+        return ((st.get("User") or {}).get(str(me)) or {}).get("LoginName") or None
 
     def _tailscale_account_cmd(self, argv, timeout=30):
         """Run `tailscale switch/logout ...`: as the operator, else with
@@ -14492,8 +14598,12 @@ if (data !== null) {{
                             break
                 if st is None:
                     # running but not answering: say why, do not loop
-                    return "Tailscale does not answer: " + (
-                        (err or "").strip().splitlines() or ["?"])[-1]
+                    # (the minute retry still runs: just after a restart
+                    # it answers soon)
+                    why = ((err or "").strip().splitlines() or ["?"])[-1]
+                    # denied stays denied; anything else may pass soon
+                    return ("" if re.search(r"denied|permission", why, re.I) else "retry:") \
+                        + "Tailscale does not answer: " + why
             if operator() != user:              # unknown counts as no
                 if not consent([manage, login]):
                     return f"{user} may not run Tailscale (setup declined)"
@@ -14570,6 +14680,7 @@ if (data !== null) {{
         if srv is not self._remote_srv:     # stopped in the meantime
             return False
         if ok:
+            self._remote_fails = 0
             self._remote_url = url
             self._remote_pending = None
             self._remote_show("online", url + "\nonly " + srv.handler_cls.owner)
@@ -14588,6 +14699,7 @@ if (data !== null) {{
             self._remote_stop(unpublish=False)
         # declined: the setting is off now, so this is not a failure
         self._remote_show("failed" if getattr(self, "_remote_want", False) else "off", detail)
+        print(f"[remote] failed: {detail}", file=sys.stderr)
         if not retry:
             return False
 
@@ -14596,7 +14708,9 @@ if (data !== null) {{
                 self._remote_start()
             return False
 
-        GLib.timeout_add_seconds(60, retry)
+        # soon at first (Tailscale just restarted, a boot), then each minute
+        self._remote_fails = getattr(self, "_remote_fails", 0) + 1
+        GLib.timeout_add_seconds(10 if self._remote_fails <= 3 else 60, retry)
 
     def _remote_stop(self, unpublish):
         srv, self._remote_srv = self._remote_srv, None
@@ -15882,11 +15996,31 @@ if (data !== null) {{
         row.term.feed(b"\r\n\x1b[2m[tabit] asleep to free memory: "
                       b"open this tab to wake it\x1b[0m\r\n")
 
+    # a woken tab's screen still shows the old prompt, and the screen
+    # reading calls that idle at once: a chat waits for its hooks to write
+    # (Claude, Grok), or a few seconds for one without hooks; never longer
+    # than the grace
+    _WAKE_GRACE = 30
+    _WAKE_NO_HOOKS = 8
+
+    def _ai_waking(self, row):
+        """True while a tab woken a moment ago may not be up yet."""
+        since = time.monotonic() - (getattr(row, "_woke_at", None) or -1e9)
+        if since >= self._WAKE_GRACE:
+            return False
+        key = self._agent_hook_key(row) if self._chat_cli_of(row) in ("claude", "grok") else None
+        if key:
+            return not os.path.exists(os.path.join(AGENT_HOOK_DIR, key))
+        return since < self._WAKE_NO_HOOKS
+
     def _ai_wake(self, row):
         """Start a sleeping AI tab again: its command resumes the session."""
         row._asleep = False
         row.dead = False
         row._died_young = False
+        row._wake_on_exit = False
+        row._woke_at = time.monotonic()     # see _chat_tab_hook
+        row._last_busy = time.time()        # not the first to sleep again before it is used
         row.get_style_context().remove_class("dead")
         row.subtitle.set_text(row.sub_text or "")
         as_ = self._agent_status_mod()
@@ -15895,6 +16029,17 @@ if (data !== null) {{
             row._agent_display = as_.Display(ui="unknown")
         self._set_agent_status(row, "unknown", notify=False)
         row.term.feed(b"\x1b[2m[tabit] waking up\x1b[0m\r\n")
+        # a tmux tab keeps its hook key, and what its hooks wrote before it
+        # slept says "idle": the new claude (or grok) writes its own once up
+        key = self._agent_hook_key(row) if self._chat_cli_of(row) in ("claude", "grok") else None
+        for name in (key, key + ".bg") if key else ():
+            try:
+                os.unlink(os.path.join(AGENT_HOOK_DIR, name))
+            except OSError:
+                pass
+        row._agent_hook_mtime = 0
+        row._agent_hook_scan = None
+        row._agent_hook_seen = None
         path = self._ai_cd_path(row.argv)
         self._spawn_term(row, row.argv,
                          path if path and os.path.isdir(path) else GLib.get_home_dir())

@@ -1978,14 +1978,18 @@ class Chat(_Log):
             return 404, {"error": "no tabs here"}
         if any(p.get("tab") for p in self.pending.values()):
             return 409, {"error": "That tab asks a question: tap an answer on the card above."}
-        if (not self._waking and self.id == _plan_conf().get("manager") and self.mgr.tab_ops
-                and self.mgr.tab_hook(self.meta["tab"]["id"]).get("status") == "exited"):
-            # the Planner's chat must be there: its AI ended, so it starts
-            # again (going on with its conversation), and this waits for it
+        info = self.mgr.tab_hook(self.meta["tab"]["id"]) if not self._waking and self.mgr.tab_ops else {}
+        if info.get("asleep") or (info.get("status") == "exited"
+                                  and self.id == _plan_conf().get("manager")):
+            # a tab asleep to free memory, or the Planner's chat (it must be
+            # there) whose AI ended: it starts again, going on with its
+            # conversation, and this waits for it
             code, out = self.mgr.tab_ops("wake", self.meta["tab"]["id"])
             if code != 200:
                 return code, out
             self._waking = time.time()
+        elif info.get("waking"):
+            self._waking = time.time()      # woken in tabit a moment ago: not up yet
         if self.held or self._waking or self._screen_open():
             # typed now, it would close that screen and go in at once: it
             # waits here (behind any that wait already), and goes in when
@@ -2011,8 +2015,8 @@ class Chat(_Log):
             return
         if self._waking:
             status = self.mgr.tab_hook(self.meta["tab"]["id"]).get("status")
-            if status in ("ready", "idle"):
-                self._waking = 0
+            if status in ("ready", "idle", "working", "background"):
+                self._waking = 0             # up (a working one takes the line queued)
             elif status == "exited" or time.time() - self._waking > WAKE_WAIT:
                 # it did not come up: the lines stay (and can be taken back);
                 # the next line sent tries again

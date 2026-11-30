@@ -648,7 +648,7 @@ class TestInterruptKey(unittest.TestCase):
             mods |= tabit.Gdk.ModifierType.SHIFT_MASK
         if alt:
             mods |= tabit.Gdk.ModifierType.MOD1_MASK
-        ev = types.SimpleNamespace(keyval=keyval, state=mods)
+        ev = types.SimpleNamespace(keyval=keyval, state=mods, is_modifier=0)
         self.assertFalse(T._on_ai_term_key(app, None, ev, row))  # the key goes on
         return getattr(row, "_agent_esc_at", None)
 

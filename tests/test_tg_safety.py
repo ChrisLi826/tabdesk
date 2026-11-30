@@ -46,9 +46,17 @@ class TestControlOnlyTask(unittest.TestCase):
 
     def test_nothing_to_type(self):
         app = type("App", (), {"_tg_row_trouble": lambda _s, _r: None,
+                               "_ai_waking": lambda _s, _r: False,
                                "_tg_safe_text": tabit.Tabit._tg_safe_text})()
         self.assertEqual(tabit.Tabit._tg_send_task(app, object(), "\x1b\x1b", is_answer=True),
                          "nothing to type in that message")
+
+    def test_a_tab_waking_up_waits(self):
+        # its screen still shows the old prompt: typed now, the task is lost
+        app = type("App", (), {"_tg_row_trouble": lambda _s, _r: None,
+                               "_ai_waking": lambda _s, _r: True,
+                               "_tg_safe_text": tabit.Tabit._tg_safe_text})()
+        self.assertIn("waking up", tabit.Tabit._tg_send_task(app, object(), "do it"))
 
 
 

@@ -1229,7 +1229,7 @@ function planEdit(it) {
     $("pe-note").focus();
   });
   $("pe-send").onclick = send;
-  $("pe-note").onkeydown = (e) => { if (e.key === "Enter" && !e.isComposing) { e.preventDefault(); send(); } };
+  $("pe-note").onkeydown = (e) => { if (e.key === "Enter" && !ime(e)) { e.preventDefault(); send(); } };
 }
 async function planPick() {
   if (!plan) return;
@@ -1302,7 +1302,7 @@ function planNew() {
     if (ok) planNewClose(); else go.disabled = false;
   };
   $("pn-save").onclick = save;
-  $("pn-text").onkeydown = (e) => { if (e.key === "Enter" && !e.isComposing) { e.preventDefault(); save(); } };
+  $("pn-text").onkeydown = (e) => { if (e.key === "Enter" && !ime(e)) { e.preventDefault(); save(); } };
   $("pn-text").focus();
 }
 $("pladd").onclick = () => ($("plnew").dataset.mode === "new" ? planNewClose() : planNew());
@@ -1831,15 +1831,18 @@ function takeGhost() {
 $("ghost").onclick = takeGhost;
 addEventListener("resize", paintGhost);
 $("text").addEventListener("input", () => { grow(); if (cur) localStorage.setItem("draft:" + cur.id, $("text").value); });
+// Safari ends the input-method word before the Enter keydown, so isComposing is
+// false there; keyCode 229 still marks that Enter as the input method's own.
+function ime(e) { return e.isComposing || e.keyCode === 229; }
 $("text").addEventListener("keydown", (e) => {
-  if (atHit && !e.isComposing) {
+  if (atHit && !ime(e)) {
     const n = Math.min(atHit.list.length, atHit.list[0].put ? AT_MAX * 3 : AT_MAX);
     if (e.key === "ArrowDown" || e.key === "ArrowUp") { e.preventDefault(); atPick = (atPick + (e.key === "ArrowDown" ? 1 : n - 1)) % n; atShow(); return; }
     if (e.key === "Enter" || e.key === "Tab") { e.preventDefault(); atPut(atPick); return; }
     if (e.key === "Escape") { e.preventDefault(); atHit = null; $("atlist").hidden = true; return; }
   }
-  if (e.key === "Tab" && !e.shiftKey && !e.isComposing && takeGhost()) { e.preventDefault(); return; }
-  if (e.key === "Enter" && !e.shiftKey && !e.isComposing && !matchMedia("(pointer: coarse)").matches) { e.preventDefault(); send(); }
+  if (e.key === "Tab" && !e.shiftKey && !ime(e) && takeGhost()) { e.preventDefault(); return; }
+  if (e.key === "Enter" && !e.shiftKey && !ime(e) && !matchMedia("(pointer: coarse)").matches) { e.preventDefault(); send(); }
 });
 $("send").onclick = send;
 
@@ -1989,7 +1992,7 @@ const SCR_KEYS = { ArrowUp: "up", ArrowDown: "down", ArrowLeft: "left", ArrowRig
   Tab: "tab", Backspace: "backspace", PageUp: "pgup", PageDown: "pgdn", Home: "home", End: "end", " ": "space" };
 let scrChain = Promise.resolve();
 $("scr-p").addEventListener("keydown", (e) => {
-  if (!scrTab || e.ctrlKey || e.metaKey || e.altKey || e.isComposing) return;
+  if (!scrTab || e.ctrlKey || e.metaKey || e.altKey || ime(e)) return;
   const tab = scrTab, key = e.key === "Escape" ? "esc" : SCR_KEYS[e.key];
   const text = !key && e.key.length === 1 ? e.key : null;
   if (!key && !text) return;
@@ -2158,6 +2161,7 @@ $("sheet").addEventListener("click", (e) => { if (e.target === $("sheet")) close
 const opts = (list, pick, label) => list.map((v) => `<option value="${esc(v)}"${v === pick ? " selected" : ""}>${esc(label ? label(v) : v)}</option>`).join("");
 
 $("add").onclick = () => (kind === "chats" ? newChat() : newGroup());
+let newChatBusy = false;
 async function newChat() {
   cfg = await api("api/chats").catch(() => cfg) || cfg;          // fresh: the groups in tabit change
   if (!cfg) await loadList();
@@ -2234,6 +2238,10 @@ async function newChat() {
   $("n-browse").onclick = () => browse($("n-cwd").value, (p) => { $("n-cwd").value = p; sessShown(); });
   $("sheetin").querySelectorAll("[data-cwd]").forEach((b) => { b.onclick = () => { $("n-cwd").value = b.dataset.cwd; sessShown(); }; });
   $("n-go").onclick = async () => {
+    const btn = $("n-go");
+    if (btn.disabled || newChatBusy) return;     // also a sheet opened again meanwhile
+    newChatBusy = true;
+    btn.disabled = true; btn.textContent = "Starting…";     // a tab takes seconds to start: one tap, one chat
     try {
       const cwd = $("n-cwd").value.trim() || "~";
       const cli = cliOf();
@@ -2246,7 +2254,8 @@ async function newChat() {
       if (account.account !== undefined) localStorage.setItem(acctKey(cli), account.account);
       if (model.model !== undefined) { localStorage.setItem("lastmodel-" + cli, model.model); localStorage.setItem("lasteffort-" + cli, model.effort); }
       closeSheet(); location.hash = "#c/" + chat.id;
-    } catch (e) { $("n-err").textContent = e.message; }
+    } catch (e) { if (btn.isConnected) { $("n-err").textContent = e.message; btn.disabled = false; btn.textContent = "Start"; } }
+    finally { newChatBusy = false; }
   };
 }
 // the folder picker is a second sheet on top, so the form under it keeps what was typed

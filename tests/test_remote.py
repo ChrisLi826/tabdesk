@@ -693,6 +693,30 @@ class TestRemoteArrows(unittest.TestCase):
             _, _, row = self._press(name, False)
             row.term.feed_child.assert_called_once_with(raw)
 
+    def test_esc_that_stops_a_claude_turn_marks_its_box(self):
+        # Claude puts a message stopped before its answer back in the box;
+        # Skip on a question or closing /usage puts nothing there
+        for cli, status, marked in (("claude", "working", True), ("codex", "working", False),
+                                    ("claude", "blocked", False), ("claude", "idle", False)):
+            app = unittest.mock.Mock(_remote_send_on=True, _REMOTE_KEYS=tabit.Tabit._REMOTE_KEYS,
+                                     _REMOTE_ARROWS=tabit.Tabit._REMOTE_ARROWS)
+            app._remote_tab_trouble.return_value = None
+            app._chat_cli_of.return_value = cli
+            row = app._tg_row_by_id.return_value
+            row._tg_box_back, row.agent_status = None, status
+            tabit.Tabit._remote_act(app, "t", "key", {"key": "esc"})
+            self.assertIs(isinstance(row._tg_box_back, float), marked, (cli, status))
+        # a Ctrl+C from the phone empties the box itself, and two close
+        # together quit Claude
+        row._tg_box_back = 1.0
+        tabit.Tabit._remote_act(app, "t", "key", {"key": "ctrl-c"})
+        self.assertIsNone(row._tg_box_back)
+        # then typing by hand into the box: what is there now is the user's
+        app._TG_CONTROL = tabit.Tabit._TG_CONTROL
+        row._tg_box_back = 1.0
+        tabit.Tabit._remote_act(app, "t", "type", {"text": "hi"})
+        self.assertIsNone(row._tg_box_back)
+
     def test_other_keys_stay_bytes(self):
         _, app, row = self._press("enter", True)
         app._press_key.assert_not_called()
@@ -726,10 +750,19 @@ class TestInjectEnter(unittest.TestCase):
     """The Enter comes a moment after the paste, one text at a time."""
 
     def setUp(self):
-        self.app = unittest.mock.Mock(_tg_safe_text=lambda t: t, _TG_ENTER_MS=300)
-        for name in ("_tg_inject", "_tg_paste", "_tg_enter"):
+        self.app = unittest.mock.Mock(_tg_safe_text=lambda t: t, _TG_ENTER_MS=300,
+                                      _TG_CLEAR_MS=150, _TG_BOX_STALE=8)
+        for name in ("_tg_inject", "_tg_paste", "_tg_paste_late", "_tg_paste_now", "_tg_enter"):
             setattr(self.app, name, getattr(tabit.Tabit, name).__get__(self.app))
         self.row = unittest.mock.Mock(_tg_typing=None)
+        self.busy = False           # what the screen shows: a turn that runs
+        as_ = unittest.mock.Mock()
+        as_.bottom_live_busy = lambda text: self.busy
+        self.app._agent_status_mod.return_value = as_
+        self.app._claude_box_text = tabit.Tabit._claude_box_text
+        self.box = "\u276f\xa0the stopped message"       # what Claude put back in its box
+        self.app._term_tail_text.side_effect = lambda *_a, **_k: (
+            "\u276f an old message\n\u25cf a reply\n" + "\u2500" * 20 + "\n" + self.box + "\n" + "\u2500" * 20)
         self.timers = []
         patch = unittest.mock.patch.object(
             tabit.GLib, "timeout_add",
@@ -781,6 +814,115 @@ class TestInjectEnter(unittest.TestCase):
         self.tick()
         self.assertEqual(self.keys(), ["one", b"\r", "two", b"\r", "three", b"\r"])
         self.assertIsNone(self.row._tg_typing)
+
+    def test_a_box_given_back_after_esc_is_emptied_first(self):
+        # the stopped message waits in Claude's box: Ctrl+C, then the new one
+        self.row._tg_box_back = tabit.time.monotonic()
+        self.app._tg_inject(self.row, "two")
+        self.assertEqual(self.keys(), [b"\x03"])
+        ms, fn, a = self.timers.pop(0)
+        self.assertEqual(ms, 150)
+        self.assertFalse(fn(*a))
+        self.assertEqual(self.keys(), [b"\x03", "two"])
+        self.tick()
+        self.assertEqual(self.keys(), [b"\x03", "two", b"\r"])
+        self.assertIsNone(self.row._tg_box_back)
+        self.app._tg_inject(self.row, "three")          # only once
+        self.tick()
+        self.assertEqual(self.keys()[3:], ["three", b"\r"])
+
+    def late(self):
+        ms, fn, a = self.timers.pop(0)
+        self.assertEqual(ms, 150)
+        self.assertFalse(fn(*a))
+
+    def test_an_esc_in_the_wait_never_makes_a_second_ctrl_c(self):
+        # two close together quit Claude
+        self.row._tg_box_back = tabit.time.monotonic()
+        self.app._tg_inject(self.row, "two")
+        self.row._tg_box_back = tabit.time.monotonic()      # Esc again before the paste
+        self.late()
+        self.assertEqual(self.keys(), [b"\x03", "two"])
+
+    def test_no_ctrl_c_into_a_turn_the_esc_did_not_stop(self):
+        self.row.agent_status = "working"
+        self.row._tg_box_back = tabit.time.monotonic() - 60
+        self.app._tg_inject(self.row, "two")
+        self.assertEqual(self.keys(), ["two"])
+        self.assertIsNone(self.row._tg_box_back)
+        # just stopped: tabit still says working for a few seconds
+        self.tick()
+        self.row.reset_mock()
+        self.row._tg_box_back = tabit.time.monotonic()
+        self.app._tg_inject(self.row, "three")
+        self.assertEqual(self.keys(), [b"\x03"])
+
+    def test_no_ctrl_c_while_a_turn_runs_on_screen(self):
+        # Stop with a line queued: Claude sends that one at once and works
+        # on it, still "working" in tabit; its box is empty
+        self.row.agent_status = "working"
+        self.busy = True
+        self.row._tg_box_back = tabit.time.monotonic()
+        self.app._tg_inject(self.row, "two")
+        self.assertEqual(self.keys(), ["two"])
+        self.assertIsNone(self.row._tg_box_back)
+
+    def test_no_ctrl_c_when_the_box_is_empty(self):
+        # a reply streaming in shows no busy line: the empty box tells
+        self.row.agent_status = "working"
+        self.box = "\u276f\xa0"
+        self.row._tg_box_back = tabit.time.monotonic()
+        self.app._tg_inject(self.row, "two")
+        self.assertEqual(self.keys(), ["two"])
+
+    def test_the_box_is_the_last_prompt_line(self):
+        f = tabit.Tabit._claude_box_text
+        self.assertEqual(f("\u276f old\n\u25cf hi\n\u2500\u2500\n\u276f\xa0new words\n\u2500\u2500\n  status"), "new words")
+        self.assertEqual(f("\u276f old\n\u2500\u2500\n\u276f\xa0\n\u2500\u2500"), "")
+        self.assertEqual(f("no box here"), "")
+        # a pane taller than the chat: blank rows under the box; a long message
+        long = "\u276f\xa0line 1\n" + "".join(f"  line {i}\n" for i in range(2, 30))
+        rule = "\u2500" * 20 + "\n"
+        self.assertEqual(f("\u276f old\n" + rule + long + rule + "  status\n" + "\n" * 30),
+                         "line 1\n" + "\n".join(f"line {i}" for i in range(2, 30)))
+        # a first line left empty, the message below it
+        self.assertEqual(f(rule + "\u276f\xa0\n  second line\n" + rule), "second line")
+        # a menu, and a ❯ quoted in a reply: not the box
+        self.assertEqual(f("Do you want to proceed?\n\u276f 1. Yes\n  2. No\nEsc to cancel"), "")
+        self.assertEqual(f("\u25cf run this:\n\u276f git status\n  more reply"), "")
+
+    def test_a_late_paste_that_fails_or_finds_the_tab_gone_does_not_block(self):
+        for gone in ("fails", "dead", "asleep"):
+            self.row.reset_mock()
+            self.row._tg_typing, self.row.dead, self.row._asleep = None, False, False
+            self.row.term.paste_text.side_effect = RuntimeError("closing") if gone == "fails" else None
+            self.row._tg_box_back = tabit.time.monotonic()
+            self.app._tg_inject(self.row, "one")
+            setattr(self.row, {"fails": "x", "dead": "dead", "asleep": "_asleep"}[gone], True)
+            self.late()
+            self.assertIsNone(self.row._tg_typing, gone)
+            self.assertEqual(self.timers, [], gone)
+
+    @staticmethod
+    def status_app():
+        return unittest.mock.Mock(_AGENT_STATUS_GLYPHS=tabit.Tabit._AGENT_STATUS_GLYPHS)
+
+    def test_the_box_mark_ends_when_a_turn_begins_or_a_key_is_typed(self):
+        # a Ctrl+C left over from an old Stop would stop a running turn
+        for start in ("idle", "ready", "unknown"):
+            row = unittest.mock.Mock(agent_status=start, _tg_box_back=1.0)
+            tabit.Tabit._set_agent_status(self.status_app(), row, "working")
+            self.assertIsNone(row._tg_box_back, start)
+        row = unittest.mock.Mock(agent_status="working", _tg_box_back=1.0)
+        tabit.Tabit._set_agent_status(self.status_app(), row, "idle")
+        self.assertEqual(row._tg_box_back, 1.0)        # Stop, then idle: still in the box
+        row = unittest.mock.Mock(_tg_box_back=1.0)
+        shift = unittest.mock.Mock(state=0, keyval=tabit.Gdk.KEY_Shift_L, is_modifier=1)
+        tabit.Tabit._on_ai_term_key(unittest.mock.Mock(), None, shift, row)
+        self.assertEqual(row._tg_box_back, 1.0)        # Shift alone, Alt+Tab: not typing
+        event = unittest.mock.Mock(state=0, keyval=tabit.Gdk.KEY_a, is_modifier=0)
+        tabit.Tabit._on_ai_term_key(unittest.mock.Mock(), None, event, row)
+        self.assertIsNone(row._tg_box_back)
 
     def test_a_failed_paste_does_not_stop_the_next(self):
         self.row.term.paste_text.side_effect = [RuntimeError("closing"), None]
@@ -974,6 +1116,91 @@ class TestRemoteGroupColour(unittest.TestCase):
         tabit.Tabit._remote_manage(app, "groupop", "red", {"color": "blue"})
         self.assertEqual(picked, [self.hdr])
 
+class TestRemoteRecovers(unittest.TestCase):
+    """Remote comes back by itself after Tailscale restarts."""
+
+    def test_owner_is_unknown_just_after_tailscaled_starts(self):
+        # its "User" is null then: Remote must retry, not stop with no owner
+        f = tabit.Tabit._tailscale_owner
+        st = {"Self": {"UserID": 7}, "User": {"7": {"LoginName": "ann@example.com"}}}
+        self.assertEqual(f(st), "ann@example.com")
+        for broken in ({"Self": {"UserID": 7}, "User": None}, {"Self": None, "User": None},
+                       {"Self": {"UserID": 7}, "User": {"7": None}}, None, [], {}):
+            self.assertIsNone(f(broken), broken)
+
+    def test_remote_retries_soon_at_first_then_each_minute(self):
+        app = unittest.mock.Mock(_remote_want=True, _remote_fails=0)
+        waits = []
+        with unittest.mock.patch.object(tabit.GLib, "timeout_add_seconds",
+                                        side_effect=lambda s, fn: waits.append(s)):
+            for _ in range(5):
+                tabit.Tabit._remote_fail(app, None, "Tailscale is starting")
+        self.assertEqual(waits, [10, 10, 10, 60, 60])
+
+
+class TestTailscaleStatusRow(unittest.TestCase):
+    """What Settings > Remote shows of Tailscale, and turning it on again."""
+
+    def test_states(self):
+        me = {"DNSName": "box.tail-ex.ts.net.", "HostName": "box", "TailscaleIPs": ["100.64.0.7"]}
+        st = lambda bs, **kw: {"BackendState": bs, "Self": dict(me, **kw)}
+        f = tabit.Tabit._tailscale_state_from
+        self.assertEqual(f(st("Running", Online=True)),
+                         {"state": "ok", "text": "on · box.tail-ex.ts.net · 100.64.0.7", "notes": []})
+        self.assertEqual(f(st("Running", Online=False))["state"], "offline")
+        for bs, state in (("Stopped", "off"), ("Starting", "starting"), ("NeedsLogin", "login"),
+                          ("NeedsMachineAuth", "approve"), ("NoState", "other")):
+            self.assertEqual(f(st(bs))["state"], state, bs)
+        self.assertEqual(f(None)["state"], "daemon")       # tailscaled did not answer
+        notes = f(dict(st("Running"), Health=["a", "", "b", "c", "d"]))["notes"]
+        self.assertEqual(notes, ["a", "b", "c"])
+
+    def run_up(self, answers):
+        calls = []
+
+        def run(argv, **_kw):
+            calls.append(argv)
+            code, out = answers.pop(0)
+            return unittest.mock.Mock(returncode=code, stdout=out, stderr="")
+        with unittest.mock.patch.object(tabit.subprocess, "run", side_effect=run):
+            try:
+                tabit.Tabit._tailscale_up(None)
+                return calls, None
+            except RuntimeError as e:
+                return calls, str(e)
+
+    def test_up_keeps_this_computers_settings(self):
+        self.assertEqual(self.run_up([(0, "")]), ([["tailscale", "up"]], None))
+        refused = ("Error: changing settings via 'tailscale up' requires mentioning all\n"
+                   "non-default flags. To proceed, either re-run your command with --reset or\n"
+                   "use the command below to explicitly mention the current value of\n"
+                   "all non-default settings:\n\n"
+                   "\ttailscale up --advertise-exit-node --operator=ann\n")
+        calls, err = self.run_up([(1, refused), (0, "")])
+        self.assertEqual(calls, [["tailscale", "up"],
+                                 ["tailscale", "up", "--advertise-exit-node", "--operator=ann"]])
+        self.assertIsNone(err)
+        calls, err = self.run_up([(1, "something else broke")])
+        self.assertEqual((len(calls), err), (1, "something else broke"))
+        # never the --reset it offers: that drops the settings
+        calls, err = self.run_up([(1, "\ttailscale up --reset\n")])
+        self.assertEqual(len(calls), 1)
+        # a command it cannot read is an error, not a crash
+        calls, err = self.run_up([(1, "\ttailscale up --hostname='box\n")])
+        self.assertIn("could not read", err)
+
+    def test_up_without_operator_asks_for_the_password(self):
+        app = unittest.mock.Mock()
+        answers = [(1, "Access denied: prefs write access denied")]
+
+        def run(argv, **_kw):
+            code, out = answers.pop(0)
+            return unittest.mock.Mock(returncode=code, stdout=out, stderr="")
+        with unittest.mock.patch.object(tabit.subprocess, "run", side_effect=run):
+            tabit.Tabit._tailscale_up(app)
+        app._sudo.assert_called_once_with(["tailscale", "up"], 120)
+
+
 class TestTailscaleSetup(unittest.TestCase):
     """_tailscale_prepare against a fake tailscale: what it asks, runs and
     opens. Counts matter here: a retry every minute must never nag."""
@@ -992,11 +1219,13 @@ class TestTailscaleSetup(unittest.TestCase):
                                  for k, v in old.items()])
         self.asked, self.sudo, self.opened, self.declined = [], [], [], []
         self.answer = True
+        self.settings = {}
         self.srv = object()
         test = self
 
         class Stub:
             _remote_srv = self.srv
+            _load_settings = staticmethod(lambda: test.settings)
 
             def _remote_ask(self, title, body):
                 test.asked.append(body)
@@ -1069,6 +1298,18 @@ class TestTailscaleSetup(unittest.TestCase):
         self.assertEqual((len(self.asked), self.sudo, self.declined), (1, [], [1]))
         self.assertIn("declined", self.prepare())      # a retry does not ask again
         self.assertEqual(len(self.asked), 1)
+
+    def test_turned_off_in_settings_stays_off(self):
+        # Remote would log in again (tailscale up): not after an "off" in Settings
+        self.ready(state="Stopped")
+        self.settings = {"tailscale_off": True}
+        self.assertTrue(self.prepare().startswith("retry:Tailscale is off"))
+        self.assertEqual((self.asked, self.sudo, self.opened), ([], [], []))
+        self.state(state="Starting")                    # after a restart: still off
+        self.assertTrue(self.prepare().startswith("retry:Tailscale is off"))
+        self.settings = {"tailscale_off": False}
+        self.state(state="Stopped")
+        self.assertIsNone(self.prepare())               # on again: Remote goes on as before
 
     def test_starting_or_waiting_for_approval_retries_quietly(self):
         for state in ("Starting", "NeedsMachineAuth"):

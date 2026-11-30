@@ -3382,6 +3382,55 @@ class HeldWhileScreenTest(Base):
             self.chat.mirror_send("four")
             self.assertEqual(len(ops), 3)
 
+    def test_a_tab_asleep_to_free_memory_wakes_for_a_line(self):
+        status, ops = ["exited"], []
+
+        def hook(tab, text=None, key=None, queue=False, screen=False):
+            if text is None and key is None:
+                info = {"title": "x", "status": status[0], "transcript": self.path, "cli": "claude", "screen": self.BOX}
+                return dict(info, asleep=True) if status[0] == "exited" else info
+            self.typed.append(text)
+            return 200, {"ok": True}
+        self.mgr.tab_hook = hook
+        self.mgr.tab_ops = lambda op, target=None, body=None: (ops.append((op, target)), (200, {"ok": True}))[1]
+        self.assertEqual(self.chat.mirror_send("hi")[1].get("held"), True)
+        self.assertEqual((ops, self.typed), ([("wake", "t1")], []))
+        status[0] = "idle"
+        self.chat._send_held()
+        self.assertEqual(self.typed, ["hi"])
+
+    def test_a_tab_woken_in_tabit_a_moment_ago_holds_the_line(self):
+        status, waking = ["unknown"], [True]
+
+        def hook(tab, text=None, key=None, queue=False, screen=False):
+            if text is None and key is None:
+                info = {"title": "x", "status": status[0], "transcript": self.path, "cli": "claude", "screen": self.BOX}
+                return dict(info, waking=True) if waking[0] else info
+            self.typed.append(text)
+            return 200, {"ok": True}
+        self.mgr.tab_hook = hook
+        self.mgr.tab_ops = lambda *a, **k: self.fail("it is awake already")
+        self.assertEqual(self.chat.mirror_send("hi")[1].get("held"), True)
+        self.assertEqual(self.typed, [])
+        status[0], waking[0] = "idle", False
+        self.chat._send_held()
+        self.assertEqual(self.typed, ["hi"])
+
+    def test_a_woken_tab_that_starts_working_takes_the_line(self):
+        # busy at once (a turn it resumed): the line goes in queued, no 2-minute wait
+        status = ["unknown"]
+
+        def hook(tab, text=None, key=None, queue=False, screen=False):
+            if text is None and key is None:
+                return {"title": "x", "status": status[0], "transcript": self.path, "cli": "claude", "screen": self.BOX}
+            self.typed.append((text, queue))
+            return 200, {"ok": True}
+        self.mgr.tab_hook = hook
+        self.chat.held, self.chat._waking = [("a", "hi")], time.time()
+        status[0] = "working"
+        self.chat._send_held()
+        self.assertEqual((self.typed, self.chat._waking), ([("hi", True)], 0))
+
     def test_a_held_line_the_tab_refuses_waits_again(self):
         answers = [(200, {"ok": True}), (409, {"error": "busy"})]
 

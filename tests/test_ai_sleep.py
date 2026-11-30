@@ -202,12 +202,84 @@ class TestSleepAndWake(unittest.TestCase):
     def test_wake_runs_its_own_command_again(self):
         app = mock.Mock()
         app._ai_cd_path.return_value = "/nonexistent-dir"
+        app._agent_hook_key.return_value = None
         r = self.gtk_row()
         r._asleep = r.dead = True
         T._ai_wake(app, r)
         self.assertFalse(r._asleep or r.dead)
         app._spawn_term.assert_called_once_with(r, r.argv, tabit.GLib.get_home_dir())
         r.subtitle.set_text.assert_called_with("~/w")
+
+    def test_wake_drops_what_the_hooks_wrote_before_it_slept(self):
+        # a tmux tab keeps its hook key: the old "idle" would let a chat
+        # line in before the new claude is up
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(tabit, "AGENT_HOOK_DIR", d):
+            for name in ("ai-claude-w-1", "ai-claude-w-1.bg", "other"):
+                open(os.path.join(d, name), "w").write("idle\n")
+            app = mock.Mock()
+            app._ai_cd_path.return_value = "/nonexistent-dir"
+            app._agent_hook_key.return_value = "ai-claude-w-1"
+            app._chat_cli_of.return_value = "claude"
+            r = self.gtk_row()
+            r._asleep = r.dead = True
+            r._agent_hook_mtime = 5.0
+            T._ai_wake(app, r)
+            self.assertEqual(os.listdir(d), ["other"])
+            self.assertEqual(r._agent_hook_mtime, 0)
+            # Grok's hooks write the same file; Codex has none of its own there
+            for cli, kept in (("grok", False), ("codex", True)):
+                open(os.path.join(d, "ai-claude-w-1"), "w").write("idle\n")
+                app._chat_cli_of.return_value = cli
+                r._asleep = r.dead = True
+                T._ai_wake(app, r)
+                self.assertIs("ai-claude-w-1" in os.listdir(d), kept, cli)
+
+    def test_a_woken_tab_is_not_up_until_its_hooks_say_so(self):
+        # its screen still shows the old prompt, which reads as idle
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(tabit, "AGENT_HOOK_DIR", d):
+            app = mock.Mock(_WAKE_GRACE=30, _WAKE_NO_HOOKS=8)
+            app._agent_hook_key.return_value = "k"
+            r = row("a")
+            self.assertFalse(T._ai_waking(app, r))              # never woken
+            r._woke_at = tabit.time.monotonic()
+            app._chat_cli_of.return_value = "claude"
+            self.assertTrue(T._ai_waking(app, r))
+            open(os.path.join(d, "k"), "w").write("idle\n")    # its SessionStart hook ran
+            self.assertFalse(T._ai_waking(app, r))
+            app._chat_cli_of.return_value = "codex"             # no hooks: a few seconds
+            self.assertTrue(T._ai_waking(app, r))
+            r._woke_at -= 9
+            self.assertFalse(T._ai_waking(app, r))
+            app._chat_cli_of.return_value = "claude"            # hooks that never write
+            os.unlink(os.path.join(d, "k"))
+            self.assertTrue(T._ai_waking(app, r))
+            r._woke_at -= 30
+            self.assertFalse(T._ai_waking(app, r))
+
+    def test_a_chat_line_while_it_goes_to_sleep_wakes_it_once_it_has(self):
+        app = mock.Mock()
+        r = self.gtk_row()
+        r._asleep, r.dead, r.icon_name = True, False, "claude"
+        app._tg_row_by_id.return_value = r
+        app._remote_call = lambda fn, timeout=None: fn()
+        with mock.patch.object(tabit, "_is_ai_icon", return_value=True):
+            self.assertEqual(T._chat_tab_ops(app, "wake", "a"), (200, {"ok": True}))
+            # not ready meanwhile: a chat line waits instead of being typed
+            r.agent_status = "idle"
+            self.assertEqual(T._chat_tab_hook(app, "a")["status"], "unknown")
+            # woken a moment ago: idle reads as not up yet, but a menu it shows stays
+            r._asleep = False
+            app._ai_waking.return_value = True
+            self.assertEqual(T._chat_tab_hook(app, "a")["status"], "unknown")
+            r.agent_status = "blocked"
+            app._term_tail_text.return_value = "a menu"
+            self.assertEqual(T._chat_tab_hook(app, "a")["status"], "blocked")
+            r._asleep, r.agent_status = True, "idle"
+        app._ai_wake.assert_not_called()
+        app._ai_mark_asleep = lambda rr: T._ai_mark_asleep(app, rr)
+        T._on_child_exited(app, None, 0, r)
+        app._ai_wake.assert_called_once_with(r)
+        self.assertFalse(r._wake_on_exit)
 
     def test_the_phone_is_told_it_sleeps(self):
         r = row("a", _asleep=True, dead=True)

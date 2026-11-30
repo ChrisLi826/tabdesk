@@ -145,6 +145,7 @@
   #plnew .pl-notes, .pl-edit .pl-notes { margin: 6px 0 0; display: flex; flex-direction: column; gap: 6px; max-height: 30vh; overflow-y: auto; }
   #plnew .pl-note, .pl-edit .pl-note { background: var(--panel); border-radius: 12px; padding: 6px 10px; overflow-wrap: anywhere; white-space: pre-wrap; }
   #plnew .pl-note .hint, .pl-edit .pl-note .hint { margin: 0 0 2px; }
+  .pl-note a.path code { color: var(--cyan); }    /* a file in a comment opens over the page */
   .pl-edit textarea#pe-desc { min-height: 5.5em; resize: vertical; }
   .pl-who { border: 0; cursor: pointer; color: var(--blue); background: #7aa2f71f; font: inherit; font-size: calc(12px * var(--fs, 1)); }
   .pl-who.gone { color: var(--dim); background: #ffffff0d; text-decoration: line-through; cursor: default; }
@@ -191,6 +192,7 @@
   #pladd.open { transform: rotate(45deg); }              /* ＋ turns into ✕ while the box is open */
   #plfab.open .ic { display: none; }
   #plfab.open::after { content: "⌄"; font-size: 30px; display: block; margin-top: -10px; }
+  #plfab .ic .em { font-size: 32px; }
   #plfab .bub { position: absolute; right: -8px; top: -9px; width: 28px; height: 24px; }   /* the manager's state, as on its picture */
   #dlg-av { width: 32px; height: 32px; font-size: 24px; }
   #dlg-av .bub { right: -9px; top: -8px; width: 20px; height: 17px; } #dlg-av .bub b { font-size: 9px; gap: 1px; } #dlg-av .bub i { width: 2px; height: 2px; }
@@ -1073,8 +1075,8 @@ $("plfab").onclick = async () => {
   }
   location.hash = "#p/c";
 };
-// the round button: 💬, with the manager's state bubble when there is one
-function planFab(r) { $("plfab").innerHTML = `<span class="ic">💬</span>${r ? bub(r) : ""}`; }
+// the round button: the manager's picture and state bubble, or 💬 with no manager yet
+function planFab(r) { $("plfab").innerHTML = r ? `<span class="ic">${avOf(r).html}</span>${bub(r)}` : `<span class="ic">💬</span>`; }
 function planHead() {
   $("title").textContent = "Planner"; $("back").hidden = false; $("pill").hidden = true; $("hav").hidden = true;
   $("more").hidden = true; $("add").hidden = true; $("nearby").hidden = true; $("remote").hidden = true; $("setbtn").hidden = true; $("notify").hidden = true;
@@ -1171,7 +1173,7 @@ function planEdit(it) {
     it = planShown.find((x) => x.block === it.block);
     if (!it) { planSay("That item changed meanwhile: tap it again.", true); return; }
   }
-  const notes = it.notes.map((n) => `<div class="pl-note"><div class="hint">${esc(n.who || "")} ${esc(n.at || "")}</div>${esc(n.text)}</div>`).join("");
+  const notes = it.notes.map((n) => `<div class="pl-note"><div class="hint">${esc(n.who || "")} ${esc(n.at || "")}</div>${inline(n.text)}</div>`).join("");
   const row = $("pl-list").querySelector(`.pl-item[data-i="${it.i}"]`);
   if (!row) return;
   planEditing = it.i;

@@ -1138,6 +1138,69 @@ class TestRemoteRecovers(unittest.TestCase):
         self.assertEqual(waits, [10, 10, 10, 60, 60])
 
 
+class TestTailscaleStatusRow(unittest.TestCase):
+    """What Settings > Remote shows of Tailscale, and turning it on again."""
+
+    def test_states(self):
+        me = {"DNSName": "box.tail-ex.ts.net.", "HostName": "box", "TailscaleIPs": ["100.64.0.7"]}
+        st = lambda bs, **kw: {"BackendState": bs, "Self": dict(me, **kw)}
+        f = tabit.Tabit._tailscale_state_from
+        self.assertEqual(f(st("Running", Online=True)),
+                         {"state": "ok", "text": "on · box.tail-ex.ts.net · 100.64.0.7", "notes": []})
+        self.assertEqual(f(st("Running", Online=False))["state"], "offline")
+        for bs, state in (("Stopped", "off"), ("Starting", "starting"), ("NeedsLogin", "login"),
+                          ("NeedsMachineAuth", "approve"), ("NoState", "other")):
+            self.assertEqual(f(st(bs))["state"], state, bs)
+        self.assertEqual(f(None)["state"], "daemon")       # tailscaled did not answer
+        notes = f(dict(st("Running"), Health=["a", "", "b", "c", "d"]))["notes"]
+        self.assertEqual(notes, ["a", "b", "c"])
+
+    def run_up(self, answers):
+        calls = []
+
+        def run(argv, **_kw):
+            calls.append(argv)
+            code, out = answers.pop(0)
+            return unittest.mock.Mock(returncode=code, stdout=out, stderr="")
+        with unittest.mock.patch.object(tabit.subprocess, "run", side_effect=run):
+            try:
+                tabit.Tabit._tailscale_up(None)
+                return calls, None
+            except RuntimeError as e:
+                return calls, str(e)
+
+    def test_up_keeps_this_computers_settings(self):
+        self.assertEqual(self.run_up([(0, "")]), ([["tailscale", "up"]], None))
+        refused = ("Error: changing settings via 'tailscale up' requires mentioning all\n"
+                   "non-default flags. To proceed, either re-run your command with --reset or\n"
+                   "use the command below to explicitly mention the current value of\n"
+                   "all non-default settings:\n\n"
+                   "\ttailscale up --advertise-exit-node --operator=ann\n")
+        calls, err = self.run_up([(1, refused), (0, "")])
+        self.assertEqual(calls, [["tailscale", "up"],
+                                 ["tailscale", "up", "--advertise-exit-node", "--operator=ann"]])
+        self.assertIsNone(err)
+        calls, err = self.run_up([(1, "something else broke")])
+        self.assertEqual((len(calls), err), (1, "something else broke"))
+        # never the --reset it offers: that drops the settings
+        calls, err = self.run_up([(1, "\ttailscale up --reset\n")])
+        self.assertEqual(len(calls), 1)
+        # a command it cannot read is an error, not a crash
+        calls, err = self.run_up([(1, "\ttailscale up --hostname='box\n")])
+        self.assertIn("could not read", err)
+
+    def test_up_without_operator_asks_for_the_password(self):
+        app = unittest.mock.Mock()
+        answers = [(1, "Access denied: prefs write access denied")]
+
+        def run(argv, **_kw):
+            code, out = answers.pop(0)
+            return unittest.mock.Mock(returncode=code, stdout=out, stderr="")
+        with unittest.mock.patch.object(tabit.subprocess, "run", side_effect=run):
+            tabit.Tabit._tailscale_up(app)
+        app._sudo.assert_called_once_with(["tailscale", "up"], 120)
+
+
 class TestTailscaleSetup(unittest.TestCase):
     """_tailscale_prepare against a fake tailscale: what it asks, runs and
     opens. Counts matter here: a retry every minute must never nag."""
@@ -1156,11 +1219,13 @@ class TestTailscaleSetup(unittest.TestCase):
                                  for k, v in old.items()])
         self.asked, self.sudo, self.opened, self.declined = [], [], [], []
         self.answer = True
+        self.settings = {}
         self.srv = object()
         test = self
 
         class Stub:
             _remote_srv = self.srv
+            _load_settings = staticmethod(lambda: test.settings)
 
             def _remote_ask(self, title, body):
                 test.asked.append(body)
@@ -1233,6 +1298,18 @@ class TestTailscaleSetup(unittest.TestCase):
         self.assertEqual((len(self.asked), self.sudo, self.declined), (1, [], [1]))
         self.assertIn("declined", self.prepare())      # a retry does not ask again
         self.assertEqual(len(self.asked), 1)
+
+    def test_turned_off_in_settings_stays_off(self):
+        # Remote would log in again (tailscale up): not after an "off" in Settings
+        self.ready(state="Stopped")
+        self.settings = {"tailscale_off": True}
+        self.assertTrue(self.prepare().startswith("retry:Tailscale is off"))
+        self.assertEqual((self.asked, self.sudo, self.opened), ([], [], []))
+        self.state(state="Starting")                    # after a restart: still off
+        self.assertTrue(self.prepare().startswith("retry:Tailscale is off"))
+        self.settings = {"tailscale_off": False}
+        self.state(state="Stopped")
+        self.assertIsNone(self.prepare())               # on again: Remote goes on as before
 
     def test_starting_or_waiting_for_approval_retries_quietly(self):
         for state in ("Starting", "NeedsMachineAuth"):

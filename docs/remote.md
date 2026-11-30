@@ -51,6 +51,15 @@ Steps that need root ask for your password, and each runs at most once.
 Saying No turns Remote off again. Tailscale serves a unix socket only for a
 user who may also use sudo.
 
+The same page shows how Tailscale is doing on this computer: on (with its
+name and address), off, not connected, not logged in, or the service not
+running, with any warnings Tailscale gives. **Turn off** and **Turn on**
+stop and start it, and keep this computer's settings (an exit node, for
+one). While it is off, Remote does not turn it on again by itself.
+**Restart** restarts the Tailscale service and asks for your password.
+These are on this page only, not on the phone: turning Tailscale off from
+the phone would cut the phone off.
+
 ## The three switches
 
 **Remote** (the first switch) — a page you can only look at: groups, tabs,

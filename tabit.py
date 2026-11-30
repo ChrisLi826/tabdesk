@@ -14483,6 +14483,74 @@ if (data !== null) {{
         me = (st.get("Self") or {}).get("UserID")
         return ((st.get("User") or {}).get(str(me)) or {}).get("LoginName") or None
 
+    @staticmethod
+    def _tailscale_state_from(st):
+        """What Settings shows of Tailscale, from `tailscale status --json`
+        read as a dict (None: tailscaled did not answer). {"state", "text",
+        "notes"}; state is one of ok, offline, starting, off, login,
+        approve, daemon, other."""
+        if st is None:
+            return {"state": "daemon", "text": "not running on this computer (tailscaled)",
+                    "notes": []}
+        bs = st.get("BackendState") or ""
+        me = st.get("Self") or {}
+        name = (me.get("DNSName") or "").rstrip(".") or me.get("HostName") or ""
+        ip = (me.get("TailscaleIPs") or [""])[0]
+        notes = [str(h) for h in (st.get("Health") or []) if h][:3]
+        if bs == "Running" and me.get("Online") is False:
+            state, text = "offline", "on, but not connected"
+        elif bs == "Running":
+            state, text = "ok", " · ".join(x for x in ("on", name, ip) if x)
+        else:
+            state, text = {
+                "Stopped": ("off", "off"),
+                "Starting": ("starting", "starting…"),
+                "NeedsLogin": ("login", "not logged in (use Switch account below)"),
+                "NeedsMachineAuth": ("approve", "waits for approval in the admin console"),
+            }.get(bs, ("other", bs or "no state"))
+        return {"state": state, "text": text, "notes": notes}
+
+    def _tailscale_state(self):
+        """_tailscale_state_from for this computer; not on the GTK thread."""
+        if not shutil.which("tailscale"):
+            return {"state": "missing", "text": "not installed", "notes": []}
+        try:
+            r = subprocess.run(["tailscale", "status", "--json"], stdin=subprocess.DEVNULL,
+                               capture_output=True, text=True, timeout=10)
+            st = json.loads(r.stdout)
+        except (OSError, subprocess.SubprocessError, ValueError):
+            st = None
+        return self._tailscale_state_from(st if isinstance(st, dict) else None)
+
+    def _tailscale_up(self):
+        """Turn Tailscale on again, keeping this computer's settings. A
+        bare `tailscale up` may be refused when settings differ from the
+        defaults (an exit node); it then prints the command that names
+        them all, and that one runs. Never --reset: it drops them."""
+        def run(argv):
+            r = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True,
+                               text=True, timeout=60)
+            return r.returncode, (r.stdout + r.stderr).strip()
+        argv = ["tailscale", "up"]
+        code, out = run(argv)
+        if code == 0:
+            return
+        full = next((ln.strip() for ln in out.splitlines()
+                     if ln.strip().startswith(("tailscale up ", "sudo tailscale up "))
+                     and "--reset" not in ln), "")
+        if full:
+            try:
+                argv = shlex.split(full.removeprefix("sudo "))
+            except ValueError:
+                raise RuntimeError("could not read the command tailscale up gave")
+            code, out = run(argv)
+            if code == 0:
+                return
+        if re.search(r"access denied|permission|must be root|not the operator", out, re.I):
+            self._sudo(argv, 120)           # no operator here: with the password
+            return
+        raise RuntimeError((out.splitlines() or ["tailscale up failed"])[-1])
+
     def _tailscale_account_cmd(self, argv, timeout=30):
         """Run `tailscale switch/logout ...`: as the operator, else with
         sudo. Output text, or raise."""
@@ -14610,6 +14678,13 @@ if (data !== null) {{
                 step("operator", "letting you run Tailscale…",
                      ["tailscale", "set", f"--operator={user}"], 30)
             state = st.get("BackendState")
+            if self._load_settings().get("tailscale_off"):
+                if state != "Running":
+                    # turned off in Settings: Remote does not turn it on
+                    # again (nor while it starts, after a restart)
+                    return "retry:Tailscale is off (turned off in Settings > Remote)"
+                # on again some other way (the command line, a login)
+                GLib.idle_add(self._save_settings, {"tailscale_off": False})
             if state == "Starting":
                 return "retry:Tailscale is starting"
             if state == "NeedsMachineAuth":
@@ -19547,6 +19622,8 @@ if (data !== null) {{
             w.set_sensitive(False)          # until the account is known
 
         def ts_show(current, others, note=""):
+            if not tsst_alive[0]:
+                return False                # the window closed meanwhile
             ts_lbl.set_text((f"Tailscale account: {current}" if current else
                              "Tailscale: not logged in here")
                             + (f"\n{note}" if note else ""))
@@ -19584,6 +19661,8 @@ if (data !== null) {{
                     note = f"failed: {e}"
                 GLib.idle_add(self._remote_restart)
                 ts_refresh(note)
+                if tsst_alive[0]:
+                    tsst_check((0, 3))      # the status row above
             self._remote_ts(job)
 
         def ts_login():
@@ -19629,6 +19708,8 @@ if (data !== null) {{
                 if not note:
                     GLib.idle_add(self._remote_restart)
                 ts_refresh(note)
+                if tsst_alive[0]:
+                    tsst_check((0, 3))      # the status row above
             self._remote_ts(job)
 
         def ts_do_logout(_b):
@@ -19650,6 +19731,131 @@ if (data !== null) {{
 
         ts_logout.connect("clicked", ts_do_logout)
         ts_refresh()
+
+        # Tailscale itself: on, off or broken, and a way to turn it off or
+        # on, or to restart it. Here only, never on the phone: an off from
+        # there would cut the phone off.
+        tsst_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6,
+                           margin_start=22)
+        tsst_lbl = Gtk.Label(label="Tailscale: …", xalign=0)
+        tsst_lbl.set_line_wrap(True)
+        tsst_lbl.set_max_width_chars(40)
+        tsst_onoff = Gtk.Button(label="Turn off")
+        tsst_restart = Gtk.Button(label="Restart")
+        tsst_restart.set_tooltip_text("Restart the Tailscale service on this "
+                                      "computer. Asks for your password.")
+        tsst_again = Gtk.Button(label="↻")
+        tsst_again.set_tooltip_text("Check again")
+        tsst_row.pack_start(tsst_lbl, True, True, 0)
+        for w in (tsst_onoff, tsst_restart, tsst_again):
+            w.set_valign(Gtk.Align.CENTER)
+            tsst_row.pack_start(w, False, False, 0)
+        for w in (tsst_onoff, tsst_restart):
+            w.set_no_show_all(True)
+            w.hide()
+        tsst_alive = [True]
+        dialog.connect("destroy", lambda *_a: tsst_alive.__setitem__(0, False))
+        tsst_now = {"state": None}
+        tsst_gen = [0]          # a look started before an action does not show
+
+        def tsst_show(info, note="", gen=None):
+            if not tsst_alive[0] or (gen is not None and gen != tsst_gen[0]):
+                return False
+            tsst_now["state"] = info["state"]
+            if info["state"] == "ok" and self._load_settings().get("tailscale_off"):
+                self._save_settings({"tailscale_off": False})   # on again some other way
+            lines = [f"Tailscale: {info['text']}"] + info["notes"] + ([note] if note else [])
+            tsst_lbl.set_text("\n".join(lines))
+            tsst_onoff.set_label("Turn on" if info["state"] == "off" else "Turn off")
+            tsst_onoff.set_visible(info["state"] in ("ok", "offline", "starting", "off"))
+            tsst_restart.set_visible(info["state"] != "missing")
+            for w in (tsst_onoff, tsst_restart, tsst_again):
+                w.set_sensitive(True)
+            return False
+
+        def tsst_check(delays=(0,), note=""):
+            # after a change it takes some seconds to settle: look a few times
+            gen = tsst_gen[0]
+
+            def work():
+                for d in delays:
+                    time.sleep(d)
+                    if not tsst_alive[0] or gen != tsst_gen[0]:
+                        return
+                    GLib.idle_add(tsst_show, self._tailscale_state(), note, gen)
+            threading.Thread(target=work, daemon=True).start()
+
+        def tsst_run(doing, act, restart_remote):
+            if not tsst_alive[0]:
+                return
+            tsst_gen[0] += 1
+            tsst_lbl.set_text(f"Tailscale: {doing}")
+            for w in (tsst_onoff, tsst_restart, tsst_again):
+                w.set_sensitive(False)
+
+            def job():
+                note = ""
+                try:
+                    act()
+                except (OSError, RuntimeError, subprocess.SubprocessError) as e:
+                    note = f"failed: {e}"
+                if restart_remote and not note:
+                    GLib.idle_add(self._remote_restart)
+                tsst_check((0, 3, 6), note)
+                if not note and tsst_alive[0]:
+                    ts_refresh()            # the account row below, too
+            self._remote_ts(job)
+
+        def tsst_do_onoff(_b):
+            if tsst_now["state"] == "off":
+                def on():
+                    self._tailscale_up()
+                    GLib.idle_add(self._save_settings, {"tailscale_off": False})   # only once it is on
+                tsst_run("turning on…", on, True)
+                return
+            d = Gtk.MessageDialog(
+                transient_for=dialog, modal=True,
+                message_type=Gtk.MessageType.QUESTION,
+                buttons=Gtk.ButtonsType.NONE,
+                text="Turn Tailscale off on this computer?")
+            d.format_secondary_text(
+                "Remote stops working, and so does anything that reaches "
+                "this computer through Tailscale (an exit node too), until "
+                "you turn it on here again.")
+            d.add_buttons("Cancel", Gtk.ResponseType.CANCEL,
+                          "Turn off", Gtk.ResponseType.OK)
+            d.set_default_response(Gtk.ResponseType.CANCEL)
+            resp = d.run()
+            d.destroy()
+            if resp == Gtk.ResponseType.OK:
+                def off():
+                    self._tailscale_account_cmd(["tailscale", "down"])
+                    GLib.idle_add(self._save_settings, {"tailscale_off": True})    # only once it is off
+                # Remote starts again too: it then says Tailscale is off
+                tsst_run("turning off…", off, True)
+
+        tsst_onoff.connect("clicked", tsst_do_onoff)
+        def restart():
+            self._sudo(["systemctl", "restart", "tailscaled"], 120)
+            # Remote starts again once Tailscale knows its user: just after
+            # a start it does not, and Remote would wait a minute
+            for _i in range(20):
+                time.sleep(1)
+                try:
+                    st = json.loads(subprocess.run(
+                        ["tailscale", "status", "--json"], stdin=subprocess.DEVNULL,
+                        capture_output=True, text=True, timeout=10).stdout or "{}")
+                except (OSError, ValueError, subprocess.SubprocessError):
+                    continue
+                # known, or up and off / logged out: no user is coming
+                if self._tailscale_owner(st) or (isinstance(st, dict) and st.get(
+                        "BackendState") in ("Stopped", "NeedsLogin", "NeedsMachineAuth")):
+                    return
+
+        tsst_restart.connect("clicked", lambda _b: tsst_run(
+            "restarting… (it may ask for your password)", restart, True))
+        tsst_again.connect("clicked", lambda _b: tsst_check())
+        tsst_check()
 
         remote_note.set_text(
             ("" if link_url else
@@ -19704,7 +19910,7 @@ if (data !== null) {{
             # tg_help sits outside the grid on purpose: the grid greys
             # out when Telegram is off, which is when somebody needs it.
             ("Telegram", (tg_on, tg_grid, tg_help)),
-        ) + (("Remote", (remote_on, remote_send, remote_files, ts_row,
+        ) + (("Remote", (remote_on, remote_send, remote_files, tsst_row, ts_row,
                           remote_link, local_link, remote_note,
                           up_lbl, up_row)),) + (
             ("About", (ver_box,)),

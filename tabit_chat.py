@@ -1047,7 +1047,7 @@ def _menu_card(rows, top, picks, numbers, chosen):
     detail = textwrap.dedent("\n".join(above))[:6000]
     if i < 0 and len(rows) >= SCREEN_ROWS:       # it starts above what tabit gave
         detail = "… (the top is cut: open the tab to see all of it)\n" + detail
-    asks = [a.strip() for a in above if re.match(r"\s*(Do you want|Would you like)", a)]
+    asks = [a.strip() for a in above if re.match(r"\s*(Do you want|Would you like|Do you trust)", a)]
     question = (asks[-1] if asks else above[-1].strip() if above else "The tab asks you to choose")[:200]
     key = hashlib.md5((detail + "|".join(picks)).encode()).hexdigest()[:10]
     return {"id": "scr-" + key, "question": question, "detail": detail, "options": picks,
@@ -1058,12 +1058,13 @@ def _agy_menu(rows):
     """Antigravity's permission menu (agy 1.5): numbered rows, the chosen one
     marked with >, the others indented two spaces. A row too long for the
     screen goes on at the left edge; the menu ends at its "↑/↓ Navigate"
-    line. Its box, where one types, is marked with > too, but has no number."""
+    line. Its box, where one types, is marked with > too, but has no number.
+    The trust question has no numbers: see _agy_plain_menu."""
     opt = re.compile(r"^\s*(>\s+)?(\d+)\.\s+\S")
     sel = next((i for i in range(len(rows) - 1, -1, -1)
                 if re.match(r"^\s*>\s+\d+\.\s+\S", rows[i])), None)
     if sel is None:
-        return None
+        return _agy_plain_menu(rows)
     top = sel
     while top > 0 and not re.match(r"^\s*(>\s+)?1\.\s", rows[top]):
         top -= 1
@@ -1089,6 +1090,33 @@ def _agy_menu(rows):
     if len(picks) < 2:
         return None
     return _menu_card(rows, top, [p[:200] for p in picks], numbers, chosen)
+
+
+def _agy_plain_menu(rows):
+    """Antigravity's menu without numbers (the trust question): the chosen row
+    marked with >, the others indented two more spaces, then a blank line or
+    two and the "↑/↓ Navigate" line. Picked with the arrows and Enter."""
+    hint = next((i for i in range(len(rows) - 1, -1, -1) if "↑/↓" in rows[i]), None)
+    if hint is None:
+        return None
+    bot = hint - 1
+    while bot >= 0 and hint - bot <= 3 and not rows[bot].strip():
+        bot -= 1
+    if bot < 0 or not rows[bot].strip():
+        return None
+    top = bot
+    while top > 0 and rows[top - 1].strip():
+        top -= 1
+    block = rows[top:bot + 1]
+    marked = [i for i, r in enumerate(block) if re.match(r"^\s*>\s+\S", r)]
+    if len(block) < 2 or len(marked) != 1:
+        return None
+    sel = block[marked[0]]
+    other = re.compile(r"^ {%d}\S" % (len(sel) - len(sel.lstrip()) + 2))
+    if not all(i in marked or other.match(r) for i, r in enumerate(block)):
+        return None
+    picks = [re.sub(r"^\s*>?\s*", "", r).rstrip()[:200] for r in block]
+    return _menu_card(rows, top, picks, [None] * len(picks), marked[0])
 
 
 _SGR = re.compile(r"(\x1b\[[0-9;]*m)")

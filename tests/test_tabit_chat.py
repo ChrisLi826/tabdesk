@@ -1713,6 +1713,23 @@ AGY_PERMISSION_SCREEN = [
 ]
 
 
+AGY_TRUST_SCREEN = [
+    "Accessing workspace:",
+    "",
+    "/home/user/project",
+    "",
+    "Do you trust the contents of this project?",
+    "",
+    "Antigravity CLI requires permission to read, edit, and execute files here.",
+    "",
+    "> Yes, I trust this folder",
+    "  No, exit",
+    "",
+    "  \u2191/\u2193 Navigate \u00b7 enter Confirm",
+    "                                        auto \u00b7 Gemini 4 Neon \u00b7 high",
+]
+
+
 class AgyMirrorTest(Base):
     """A chat that shows an Antigravity (agy) tab: its bubbles come from the
     conversation's transcript.jsonl."""
@@ -1839,6 +1856,22 @@ class AgyMirrorTest(Base):
         ev = next(iter(chat.view()["pending"]))
         chat.answer(ev["rid"], False)
         self.assertEqual(self.calls, [(None, "4", False)])     # its No
+
+    def test_its_trust_question_is_a_card_answered_with_the_arrows(self):
+        menu = tc.screen_prompt(AGY_TRUST_SCREEN, "agy")
+        self.assertEqual(menu["question"], "Do you trust the contents of this project?")
+        self.assertEqual(menu["options"], ["Yes, I trust this folder", "No, exit"])
+        self.assertEqual((menu["numbers"], menu["selected"]), ([None, None], 0))
+        self.assertIsNone(tc.screen_prompt(AGY_TRUST_SCREEN[:-2], "agy"))   # no hint line
+        box = ["\u2500\u2500\u2500\u2500", "> hello", "\u2500\u2500\u2500\u2500", "", "  \u2191/\u2193 Navigate"]
+        self.assertIsNone(tc.screen_prompt(box, "agy"))                     # one row only
+        chat = self.mirror()
+        self.status, self.screen = "blocked", AGY_TRUST_SCREEN
+        chat.mirror_poll()
+        ev = next(iter(chat.view()["pending"]))
+        q = ev["questions"][0]["question"]
+        self.assertTrue(chat.answer(ev["rid"], True, answers={q: "No, exit"}))
+        self.assertEqual(self.calls, [(None, "down", False), (None, "enter", False)])
 
 
 AGY_MODELS_OUT = """gemini-4-neon-high\tGemini 4 Neon (High)

@@ -11,6 +11,7 @@ import tempfile
 import time
 import types
 import unittest
+import urllib.parse
 from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -24,6 +25,7 @@ import tabit  # noqa: E402
 
 T = tabit.Tabit
 A = "aaaaaaaa-1111-2222-3333-444444444444"
+B = "bbbbbbbb-1111-2222-3333-444444444444"
 
 
 class AccountDirs(unittest.TestCase):
@@ -245,7 +247,7 @@ class TestSwitchAccount(AccountDirs):
         super().setUp()
         self.cli = T._claude_account_add("work")
         self.app = mock.Mock(_claude_accounts=T._claude_accounts)
-        for name in ("_ai_switch_account", "_ai_session_of", "_ai_respawn",
+        for name in ("_ai_switch_account", "_ai_current_sid", "_ai_session_of", "_ai_respawn",
                      "_remote_manage_op"):
             setattr(self.app, name, getattr(T, name).__get__(self.app))
         # the sessions these tests switch have spoken: their transcript is there
@@ -544,7 +546,7 @@ class TestCodexAccounts(unittest.TestCase):
 
     def switcher(self, spoke=True):
         app = mock.Mock()
-        for name in ("_ai_switch_account", "_ai_respawn"):
+        for name in ("_ai_switch_account", "_ai_current_sid", "_ai_respawn"):
             setattr(app, name, getattr(T, name).__get__(app))
         for name in ("_ai_cli_path_of", "_ai_is_claude", "_ai_tmux_unwrap", "_ai_launch_pair",
                      "_ai_has_bypass", "_ai_model_of", "_ai_account_of", "_ai_accounts", "_ai_effort_of"):
@@ -588,3 +590,133 @@ class TestCodexAccounts(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestSwitchAI(AccountDirs):
+    """Another AI in the same tab, and back to the first one's conversation."""
+
+    def setUp(self):
+        super().setUp()
+        self.app = mock.Mock()
+        for name in ("_ai_switch_cli", "_ai_current_sid", "_ai_session_of", "_ai_respawn",
+                     "_chat_cli_of"):
+            setattr(self.app, name, getattr(T, name).__get__(self.app))
+        for name in ("_ai_cli_path_of", "_ai_is_claude", "_ai_tmux_unwrap", "_ai_launch_pair",
+                     "_agent_hook_key", "_ai_account_of", "_ai_session_saved"):
+            setattr(self.app, name, getattr(T, name))
+        # conversation A of Claude has spoken: its transcript is there
+        projects = os.path.join(self.tmp, "projects")
+        self.spoken = os.path.join(projects, re.sub(r"[^A-Za-z0-9]", "-", self.tmp))
+        os.makedirs(self.spoken)
+        open(os.path.join(self.spoken, A + ".jsonl"), "w").close()
+        self.grok = os.path.join(self.tmp, "grok-sessions")
+        for name, value in (("CLAUDE_PROJECTS_DIR", projects), ("GROK_SESSIONS_DIR", self.grok)):
+            p = mock.patch.object(tabit, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+        self.app._ai_takes_new_id = lambda cli: os.path.basename(cli) in ("claude", "grok")
+        self.app._load_ai_clis = lambda: [{"cli": c, "try": []} for c in ("claude", "codex", "grok", "agy")]
+        self.app._load_settings = lambda: {}
+        self.in_use = set()
+        self.app._ai_session_ids_in_use = lambda: self.in_use
+        self.app._ai_session_open_elsewhere = lambda sid: False
+        self.app._agy_tab_transcript = lambda *a: ""
+        self.app._tg_row_id = lambda r: "t9"
+        p = mock.patch.object(tabit, "AGENT_HOOK_DIR", os.path.join(self.tmp, "hooks"))
+        p.start()
+        self.addCleanup(p.stop)
+
+    def row(self, cli="claude", **kw):
+        stored = T._ai_launch_pair(cli, self.tmp, [], tmux=True, resume_id=A)[1]
+        r = types.SimpleNamespace(kind="term", argv=stored, agent_status="idle", dead=False,
+                                  pid=4321, title_text=cli, _live_tmux=T._ai_tmux_unwrap(stored)[1],
+                                  term=mock.Mock(), subtitle=mock.Mock(),
+                                  get_style_context=mock.Mock())
+        for k, v in kw.items():
+            setattr(r, k, v)
+        return r
+
+    def switch(self, r, cli):
+        with mock.patch.object(tabit, "_tmux_kill_session") as kill:
+            got = self.app._ai_switch_cli(r, cli)
+        return got, kill
+
+    def test_claude_to_grok_and_back_goes_on_with_each_conversation(self):
+        r = self.row()
+        old_tmux = r._live_tmux
+        (why, resumed), kill = self.switch(r, "grok")
+        self.assertEqual((why, resumed), (None, False))
+        kill.assert_called_once_with(old_tmux)
+        self.assertEqual(self.app._chat_cli_of(r), "grok")
+        self.assertEqual(r.ai_sessions, {"claude": A})
+        self.assertIn("--session-id", T._ai_tmux_unwrap(r._respawn[0])[0][2])   # a new grok conversation
+        self.assertTrue(r._woke_at)              # a chat waits until it is up
+        # the old one ended: the new one starts, the tab named after it
+        self.app._ai_respawn(r)
+        self.app._spawn_term.assert_called_once()
+        self.app._set_tab_name.assert_called_once_with(r, "grok")
+        r.term.feed.assert_called_with(b"\r\n\x1b[2m[tabit] switching to Grok\x1b[0m\r\n")
+        grok_sid = self.app._ai_session_of(r)
+        self.assertTrue(grok_sid and grok_sid != A)
+        said = os.path.join(self.grok, urllib.parse.quote(self.tmp, safe=""), grok_sid)
+        os.makedirs(said)                        # Grok got a message: it saved the conversation
+        open(os.path.join(said, "updates.jsonl"), "w").close()
+        r._live_tmux = T._ai_tmux_unwrap(r.argv)[1]
+        (why, resumed), _kill = self.switch(r, "claude")
+        self.assertEqual((why, resumed), (None, True))
+        self.assertIn(f"--resume {A}", T._ai_tmux_unwrap(r._respawn[0])[0][2])
+        self.assertEqual(r.ai_sessions, {"claude": A, "grok": grok_sid})
+
+    def test_an_ai_that_never_got_a_message_starts_afresh_when_back(self):
+        r = self.row()
+        self.switch(r, "grok")
+        self.app._ai_respawn(r)
+        grok_sid = self.app._ai_session_of(r)
+        r._live_tmux = T._ai_tmux_unwrap(r.argv)[1]
+        self.switch(r, "claude")                 # before Grok got a message
+        self.app._ai_respawn(r)
+        r._live_tmux = T._ai_tmux_unwrap(r.argv)[1]
+        (why, resumed), _kill = self.switch(r, "grok")
+        self.assertEqual((why, resumed), (None, False))
+        self.assertNotIn(grok_sid, " ".join(r._respawn[0]))
+        self.assertNotIn("grok", r.ai_sessions)
+
+    def test_a_conversation_open_elsewhere_is_not_taken(self):
+        r = self.row(ai_sessions={"grok": B})
+        self.in_use.add(B)
+        (why, resumed), _kill = self.switch(r, "grok")
+        self.assertEqual((why, resumed), (None, False))
+        self.assertNotIn(B, " ".join(r._respawn[0]))
+
+    def test_an_ended_tab_switches_at_once(self):
+        r = self.row(dead=True, agent_status="exited")
+        (why, _resumed), kill = self.switch(r, "agy")
+        self.assertIsNone(why)
+        kill.assert_not_called()
+        self.assertFalse(r.dead)
+        self.app._spawn_term.assert_called_once()
+        self.assertIsNone(r._respawn)
+
+    def test_when_it_will_not(self):
+        cases = [(self.row(), "claude", "already"),
+                 (self.row(), "vim", "pick an AI"),
+                 (self.row(agent_status="working"), "grok", "working"),
+                 (self.row(agent_status="blocked"), "grok", "answer it first"),
+                 (self.row(agent_status="background"), "grok", "background"),
+                 (self.row(_respawn=("x",)), "grok", "switching already"),
+                 (self.row(_asleep=True), "grok", "going to sleep"),
+                 (self.row(kind="note"), "grok", "not an AI tab")]
+        for row, cli, why in cases:
+            (got, resumed), kill = self.switch(row, cli)
+            self.assertIn(why, got or "", cli)
+            self.assertFalse(resumed)
+            kill.assert_not_called()
+
+    def test_each_ai_conversation_is_saved_with_the_tab(self):
+        r = self.row(ai_sessions={"claude": A, "grok": B}, sub_text="", icon_name=tabit.ICON_AI_TMUX)
+        app = types.SimpleNamespace(_session_rows=lambda: [r], _term_cwd=lambda row: None,
+                                    _unrestored=[])
+        with mock.patch.object(tabit, "_write_json") as write:
+            T._save_sessions(app)
+        [entry] = write.call_args[0][1]
+        self.assertEqual(entry["ai_sessions"], {"claude": A, "grok": B})

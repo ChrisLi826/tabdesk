@@ -635,6 +635,7 @@ AI_SESSION_FILES = {
     "agy": re.compile(
         r"/antigravity-cli/conversations/(%s)\.db$" % _UUID_RE),
 }
+GROK_SESSIONS_DIR = os.path.expanduser("~/.grok/sessions")   # <folder, quoted>/<id>/updates.jsonl
 # what a chat reads of an agy conversation (Antigravity CLI 1.5)
 AGY_TRANSCRIPT = os.path.expanduser(
     "~/.gemini/antigravity-cli/brain/%s/.system_generated/logs/transcript.jsonl")
@@ -3306,6 +3307,10 @@ class Tabit(Gtk.Window):
                     r.tg_id = s["tg"]
                 if r is not None and s.get("hunt"):
                     r.ai_hunt = True
+                if r is not None and isinstance(s.get("ai_sessions"), dict):
+                    r.ai_sessions = {k: v for k, v in s["ai_sessions"].items()
+                                     if isinstance(k, str) and isinstance(v, str)
+                                     and re.fullmatch(_UUID_RE, v)}
                 # A short name is an address. The dialog will not hand
                 # out a duplicate, but a hand-edited or hand-copied
                 # sessions.json can, and then a task typed on a phone
@@ -3509,6 +3514,8 @@ class Tabit(Gtk.Window):
                 entry["tgname"] = r.tg_name
             if getattr(r, "ai_hunt", False):
                 entry["hunt"] = True
+            if getattr(r, "ai_sessions", None):
+                entry["ai_sessions"] = dict(r.ai_sessions)   # each AI's conversation, for a switch back
             if getattr(r, "_asleep", False):
                 entry["asleep"] = True      # restored asleep: it wakes when opened
             data.append(entry)
@@ -13599,8 +13606,8 @@ if (data !== null) {{
         if action == "send":
             text = body.get("text")
             if (not isinstance(text, str) or not self._tg_safe_text(text).strip()
-                    or len(text) > 8000):
-                return 400, {"error": "text must be 1..8000 characters"}
+                    or len(text) > 20000):        # a chat's handoff to another AI is up to about 14000
+                return 400, {"error": "text must be 1..20000 characters"}
             self._tg_inject(row, text)
         elif action == "type":
             # keyboard mode: what was typed, as typed, no Enter; control
@@ -14064,7 +14071,7 @@ if (data !== null) {{
 
     def _chat_tab_ops(self, op, target=None, body=None):
         """For a chat: manage tabs the way the phone does. op: groups | new |
-        close | rename | account | model | sessions | wake. Gives (code, body). A new tab with
+        close | rename | account | model | sessions | wake | switch. Gives (code, body). A new tab with
         no group asked for stays out of groups."""
         body = dict(body or {})
         if op == "model":
@@ -14102,6 +14109,12 @@ if (data !== null) {{
                 elif getattr(row, "_asleep", False):
                     row._wake_on_exit = True    # still on its way to sleep: wakes once it has
                 return 200, {"ok": True}
+            if op == "switch":               # another AI in the same tab
+                row = self._tg_row_by_id(target)
+                if row is None or not _is_ai_icon(getattr(row, "icon_name", None)):
+                    return 404, {"error": "that is not an AI tab"}
+                why, resumed = self._ai_switch_cli(row, body.get("cli"))
+                return (409, {"error": why}) if why else (200, {"ok": True, "resumed": resumed})
             return 404, {"error": "unknown action"}
         def from_chat():
             self._from_chat = True       # a chat may open a tab that skips permission questions; the phone page may not
@@ -15894,6 +15907,115 @@ if (data !== null) {{
         got = re.findall(_UUID_RE, " ".join(getattr(row, "argv", None) or []))
         return got[-1] if got else None
 
+    def _ai_current_sid(self, row, prog):
+        """The conversation this AI tab's `prog` is in, or None before its
+        first message."""
+        argv = getattr(row, "argv", None) or []
+        if prog == "codex":
+            # its session is named after a turn; one with a file has spoken
+            tx = self._codex_rollout(list(argv) + self._codex_notified(row))
+            return (re.findall(_UUID_RE, os.path.basename(tx)) or [None])[-1]
+        if prog == "agy":
+            # the conversation its agy holds open; one with a file has spoken
+            tx = self._agy_tab_transcript(self._tg_row_id(row), list(argv),
+                                          self._ai_tmux_unwrap(argv)[1], getattr(row, "pid", None))
+            return (re.findall(_UUID_RE, tx) or [None])[-1]
+        return self._ai_session_of(row)
+
+    @classmethod
+    def _ai_session_saved(cls, prog, cwd, sid):
+        """Whether `prog` saved conversation `sid` of folder `cwd`: only one
+        that got a message can be resumed. Codex's and agy's id is only
+        known once it has a file."""
+        if prog == "claude":
+            return cls._claude_session_saved(cwd, sid)
+        if prog == "grok":
+            return any(os.path.isfile(os.path.join(GROK_SESSIONS_DIR, urllib.parse.quote(p, safe=""), sid,
+                                                   "updates.jsonl"))
+                       for p in (cwd, os.path.realpath(cwd)))
+        return True
+
+    def _ai_switch_cli(self, row, tool):
+        """GTK thread: run another AI in this tab, in the same folder: the old
+        one stops, the new one starts on its own last conversation of this
+        tab, or a new one. Gives (None, resumed) when under way, else
+        (why not, False). Each AI's conversation is kept in row.ai_sessions,
+        so switching back goes on with it."""
+        argv = getattr(row, "argv", None) or []
+        got = self._ai_cli_path_of(argv)
+        old = self._chat_cli_of(row)
+        if getattr(row, "kind", None) != "term" or not got or not old:
+            return "that is not an AI tab", False
+        entry = next((e for e in self._load_ai_clis()
+                      if os.path.basename(str(e["cli"]).rstrip("/")) == tool), None)
+        if entry is None or tool not in ("claude", "codex", "grok", "agy"):
+            return "pick an AI from tabit's list", False
+        names = {"claude": "Claude", "codex": "Codex", "grok": "Grok", "agy": "Antigravity"}
+        if tool == old:
+            return f"it runs {names[tool]} already", False
+        if getattr(row, "_respawn", None):
+            return "it is switching already: wait a moment", False
+        gone = getattr(row, "dead", False)
+        if getattr(row, "_asleep", False) and not gone:
+            return "it is going to sleep: try again in a moment", False
+        status = getattr(row, "agent_status", None)
+        if not gone:
+            if status == "working":
+                return f"{names[old]} is working: switch when it stops", False
+            if status == "blocked":
+                return f"{names[old]} is asking something: answer it first", False
+            if status == "background":
+                return "background work still runs: switch when it is done", False
+        sessions = dict(getattr(row, "ai_sessions", None) or {})
+        sid = self._ai_current_sid(row, old)
+        if sid and self._ai_session_saved(old, got[1], sid):
+            sessions[old] = sid
+        else:
+            sessions.pop(old, None)         # it never got a message: nothing to go back to
+        resume = sessions.get(tool)
+        if resume and (resume in self._ai_session_ids_in_use() or (
+                self._ai_is_claude(tool) and self._ai_session_open_elsewhere(resume))):
+            resume = None                   # open in another tab: a new one here
+        run = entry["cli"]
+        launch, stored, _icon = self._ai_launch_pair(
+            run, got[1], list(entry.get("try") or []),
+            bypass=bool(self._load_settings().get("ai_claude_bypass")) and self._ai_is_claude(run),
+            tmux=self._ai_tmux_unwrap(argv)[1] is not None,
+            continue_now=bool(resume), resume_later=True, resume_id=resume,
+            new_sid=(str(uuid.uuid4()) if not resume and self._ai_takes_new_id(run) else None))
+        old_tmux = getattr(row, "_live_tmux", None)
+        row._respawn = (launch, got[1], got[0], run)
+        row._respawn_note = f"switching to {names[tool]}"
+        row.argv = stored
+        row.ai_hunt = True                  # a new codex or agy names its id with the first message
+        row.ai_sessions = sessions
+        row._agent_hook_scan = None
+        row._agent_hook_seen = None
+        row._woke_at = time.monotonic()     # a chat holds its lines until it is up: _ai_waking
+        row._last_busy = time.time()
+        # what the hooks of an earlier run under the same tmux name wrote
+        # says "idle": the new one writes its own once up (as _ai_wake)
+        key = self._agent_hook_key(row) if tool in ("claude", "grok") else None
+        for name in (key, key + ".bg") if key else ():
+            try:
+                os.unlink(os.path.join(AGENT_HOOK_DIR, name))
+            except OSError:
+                pass
+        if gone:                          # ended or asleep: nothing to stop
+            row._asleep = row.dead = row._died_young = False
+            row._wake_on_exit = False
+            row.get_style_context().remove_class("dead")
+            self._ai_respawn(row)
+        elif old_tmux:
+            _tmux_kill_session(old_tmux)    # its attach ends, and the tab with it
+        elif getattr(row, "pid", None):
+            try:
+                os.killpg(row.pid, signal.SIGHUP)
+            except OSError:
+                os.kill(row.pid, signal.SIGHUP)
+        self._save_sessions_soon()
+        return None, bool(resume)
+
     def _ai_switch_account(self, row, name, model=None, effort=None):
         """GTK thread: go on with this Claude or Codex tab's conversation
         under account `name` ("" = Default), `model` ("" = the program's
@@ -15935,17 +16057,7 @@ if (data !== null) {{
             return f"{who} is asking something: answer it first"
         if status == "background":
             return "background work still runs: switch when it is done"
-        if prog == "codex":
-            # its session is named after a turn; one with a file has spoken
-            tx = self._codex_rollout(list(argv) + self._codex_notified(row))
-            sid = (re.findall(_UUID_RE, os.path.basename(tx)) or [None])[-1]
-        elif prog == "agy":
-            # the conversation its agy holds open; one with a file has spoken
-            tx = self._agy_tab_transcript(self._tg_row_id(row), list(argv),
-                                          self._ai_tmux_unwrap(argv)[1], getattr(row, "pid", None))
-            sid = (re.findall(_UUID_RE, tx) or [None])[-1]
-        else:
-            sid = self._ai_session_of(row)
+        sid = self._ai_current_sid(row, prog)
         if not sid:
             return "no conversation yet: send one message first"
         old_tmux = getattr(row, "_live_tmux", None)   # what runs, not what argv says
@@ -15986,8 +16098,9 @@ if (data !== null) {{
         launch, path, old_cli, new_cli = row._respawn
         row._respawn = None
         prog = os.path.basename(new_cli.rstrip("/"))
-        old_title = f"{prog} · {self._ai_account_of(old_cli)}" \
-            if self._ai_account_of(old_cli) else prog
+        old_prog = os.path.basename(old_cli.rstrip("/"))   # another AI after a switch
+        old_title = f"{old_prog} · {self._ai_account_of(old_cli)}" \
+            if self._ai_account_of(old_cli) else old_prog
         if getattr(row, "title_text", None) == old_title:
             acct = self._ai_account_of(new_cli)
             self._set_tab_name(row, f"{prog} · {acct}" if acct else prog)
@@ -15995,7 +16108,8 @@ if (data !== null) {{
         row.subtitle.set_text(row.sub_text)
         row._agent_hook_tx = ""
         row._agent_hook_mtime = 0
-        row.term.feed(b"\r\n\x1b[2m[tabit] switching account\x1b[0m\r\n")
+        note, row._respawn_note = getattr(row, "_respawn_note", None) or "switching account", None
+        row.term.feed(b"\r\n\x1b[2m[tabit] " + note.encode() + b"\x1b[0m\r\n")
         self._set_agent_status(row, "unknown")
         self._spawn_term(row, launch, path if os.path.isdir(path) else GLib.get_home_dir())
         self._save_sessions_soon()

@@ -1399,7 +1399,7 @@ function take(me, d) {
   paintLive(me);
   // a message waits for a screen open in the tab: show that screen, so it
   // can be seen and closed (it may have been opened at the desk, or left)
-  if (me.kind === "chats" && me.queued.some((q) => q.held) && $("scr").hidden) screenOpen("the tab's screen", false);
+  if (me.kind === "chats" && me.queued.some((q) => q.held) && $("scr").hidden) screenOpen("Your lines wait", false);
   paintAsks(me);
   header(me);
   paintGhost();
@@ -1510,7 +1510,10 @@ function paintLive(me) {
       (me.bg || []).map((x) => `<br><span class="bgt">${esc(x)}</span>`).join("") + '</div>';
   // what the tab's Claude holds while it works: it reads it after its current step
   for (const q of me.queued || [])
-    html += `<div class="b me queued">${esc(q.text)}<div class="qn">${q.held ? "Queued: the tab shows a screen (below); sent when it closes" : "Queued: Claude reads it after its current step"}` +
+    html += (q.text || "").startsWith(HANDOFF_HEAD)
+      ? `<div class="b me queued">The recent messages, for the new AI<div class="qn">Sent when it is up` +
+        `<button type="button" class="unq" data-key="${esc(q.key)}">Take back</button></div></div>`
+      : `<div class="b me queued">${esc(q.text)}<div class="qn">${q.held ? "Queued: the tab shows a screen (below); sent when it closes" : "Queued: Claude reads it after its current step"}` +
       `<button type="button" class="unq" data-key="${esc(q.key)}">Take back</button></div></div>`;
   l.innerHTML = html;
 }
@@ -1548,6 +1551,7 @@ function joinRelay(me, ev) {
   return true;
 }
 // "[from @name]: text" is what another AI tab sends: [name, text], or null
+const HANDOFF_HEAD = "[tabit handoff]";   // what a chat types into the AI that takes over its tab
 function fromTab(text) {
   const m = /^\[from @([^\]\s]+)\]: ?/.exec(text || "");
   return m ? [m[1], text.slice(m[0].length)] : null;
@@ -1559,6 +1563,12 @@ function drawOne(me, ev) {
       if (fromTab(ev.text)) {            // another AI tab typed it, not the user
         const [name, text] = fromTab(ev.text), c = (cfg?.chats || []).find((x) => x.at === name);
         return div("b ai", `<div class="who" style="color:${colorOf(name)}">${c ? emo(face(c)) : "🤖"} ${esc(name)}</div>${md(text)}`);
+      }
+      if (ev.text && ev.text.startsWith(HANDOFF_HEAD)) {   // the recent messages, handed to another AI
+        const d = document.createElement("details");
+        d.className = "tool";
+        d.innerHTML = `<summary>${esc(ev.text.split("\n")[0].slice(HANDOFF_HEAD.length).split(".")[0].trim())}: the recent messages, handed over</summary><pre>${esc(ev.text)}</pre>`;
+        return d;
       }
       return div("b me", `${ev.reply ? `<div class="quote"${ev.reply.seq ? ` data-go="${+ev.reply.seq}"` : ""}><b>${esc(ev.reply.who)}</b>${esc(ev.reply.snip)}</div>` : ""}${esc(ev.text)}${ev.to ? `<div class="to">to ${ev.to.map((x) => "@" + esc(x)).join(" ")}</div>` : ""}`);
     case "text":
@@ -1665,7 +1675,7 @@ $("msgs").addEventListener("click", async (e) => {
     try {
       const out = await api(`${base(cur.kind)}/${cur.id}/unqueue`, { key: unq.dataset.key });
       const t = $("text");                     // back in the box, to change or delete
-      if (!t.value.trim()) { t.value = out.text; t.dispatchEvent(new Event("input")); }
+      if (!t.value.trim() && !(out.text || "").startsWith(HANDOFF_HEAD)) { t.value = out.text; t.dispatchEvent(new Event("input")); }   // a handoff is just dropped
       const i = (cur.queued || []).findIndex((q) => q.key === unq.dataset.key);
       if (i >= 0) cur.queued.splice(i, 1);    // a repaint before the next look keeps it gone
       unq.closest(".b").remove();
@@ -2429,6 +2439,8 @@ const settings = async (t = cur) => {
     if ((codex || agy) && modelNow && !cmodels.some((x) => x.name === modelNow)) cmodels.push({ name: modelNow, label: modelNow, efforts: ["", ...(agyEffort ? [agyEffort] : [])] });
     sheet(`<h2>${t.planner ? "Planner" : "Chat"}</h2><div id="e-look"></div><div class="hint">${m.tab ? "Its tab in tabit: the name is the tab’s name" : esc(tilde(m.cwd))}</div>
       <label>Name</label><input id="e-title" value="${esc(m.title)}" maxlength="80">
+      ${m.tab && (cfg.clis || []).length > 1 ? `<label>AI</label><div style="display:flex;gap:8px;align-items:center"><select id="e-cli" style="flex:1">${cfg.clis.map((c) => `<option value="${c}"${c === (m.tab.cli || "claude") ? " selected" : ""}>${AI_NAMES[c] || "Claude"}</option>`).join("")}</select><button type="button" id="e-switch">Switch</button></div>
+      <div class="hint">The tab runs the AI you pick instead, in the same folder. It gets the recent messages and goes on. Switch back, and the earlier AI goes on with its own conversation.</div>` : ""}
       <div ${grok ? "hidden" : ""}><div ${agy ? "hidden" : ""}><label>Account</label><select id="e-account">${accts.map((a) => `<option value="${esc(a.name)}"${a.name === (m.account || "") ? " selected" : ""}>${esc(a.label)}</option>`).join("")}</select></div>
       <div ${m.tab ? "hidden" : ""}><label>When Claude wants to do something</label><select id="e-mode">${opts(cfg.modes, m.mode, (x) => MODE_NAME[x])}</select>
       <div class="hint warn" id="e-warn" ${m.mode === "bypass" ? "" : "hidden"}>Bypass: no questions asked.</div></div>
@@ -2443,6 +2455,13 @@ const settings = async (t = cur) => {
       <label>Done shows the last … days</label><input id="pp-days" type="number" min="1" max="365" inputmode="numeric" value="${plan.done_days}">` : ""}
       <div class="hint" id="e-err" style="color:var(--red)"></div>
       <div class="acts">${m.default || t.planner ? "" : '<button type="button" class="danger" id="e-del">Delete</button>'}<button type="button" id="e-cancel">Cancel</button><button type="button" class="primary" id="e-save">Save</button></div>`);
+    if ($("e-switch")) $("e-switch").onclick = async () => {
+      const cli = $("e-cli").value;
+      if (cli === (m.tab.cli || "claude")) { $("e-err").textContent = `It is ${AI_NAMES[cli] || "Claude"} already.`; return; }
+      $("e-switch").disabled = true;
+      try { await api(`api/chats/${t.id}/switch`, { cli }); done(); }
+      catch (e) { $("e-err").textContent = e.message; if ($("e-switch")) $("e-switch").disabled = false; }
+    };
     $("e-reload").onclick = async () => {
       try { await api(`api/chats/${t.id}/reload`, {}); $("e-err").textContent = ""; $("e-reloaded").textContent = "Done. Your next message starts a fresh Claude."; }
       catch (e) { $("e-err").textContent = e.message; }

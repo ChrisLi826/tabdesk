@@ -2345,6 +2345,30 @@ class TabSyncTest(Base):
         body = next(o for o in self.ops if o[0] == "new")[2]
         self.assertEqual(body["group"], "")
 
+    def test_a_new_chat_can_name_a_new_group(self):
+        code, _ = tc.api(self.mgr, "POST", [], {
+            "kind": "tab", "cwd": self.dir, "group": "rgb123", "group_name": " Research ",
+        })
+        self.assertEqual(code, 200)
+        body = next(o for o in self.ops if o[0] == "new")[2]
+        self.assertEqual(body["group"], "rgb123")
+        self.assertEqual(body["group_name"], "Research")
+
+        code, _ = tc.api(self.mgr, "POST", [], {
+            "kind": "tab", "cwd": self.dir, "group": "rgb123", "group_name": "x" * 41,
+        })
+        self.assertEqual(code, 400)
+
+        code, _ = tc.api(self.mgr, "POST", [], {
+            "kind": "tab", "cwd": self.dir, "group": ["rgb123"],
+        })
+        self.assertEqual(code, 400)
+
+        code, _ = tc.api(self.mgr, "POST", [], {
+            "kind": "tab", "cwd": self.dir, "group": "rgb123", "group_name": 123,
+        })
+        self.assertEqual(code, 400)
+
     def test_a_tab_tabit_will_not_open_makes_no_chat(self):
         self.reply = (403, {"error": "managing tabs from the phone is off"})
         code, out = tc.api(self.mgr, "POST", [], {"kind": "tab", "cwd": self.dir})

@@ -1669,3 +1669,115 @@ class TestPlainTabHistory(unittest.TestCase):
     def test_the_screen_keeps_its_colours(self):
         _nums, out = self.screen(200)
         self.assertIn("38;2;", out["ansi"].split("\n")[-5])
+
+
+class TestGroupColorsAndNewGroup(unittest.TestCase):
+    """6-bit RGB group colors (77 total) and creating a new group on tab start."""
+
+    def test_group_color_palette_and_css(self):
+        self.assertEqual(len(tabit.GROUP_BASE_COLORS), 13)
+        self.assertEqual(len(tabit.GROUP_RGB_COLORS), 64)
+        self.assertEqual(len(tabit.GROUP_COLORS), 77)
+        self.assertEqual(len(set(tabit.GROUP_COLORS)), 77)
+        self.assertEqual(tabit.GROUP_COLOR_HEX["rgb000"], "#686868")
+        self.assertEqual(tabit.GROUP_COLOR_HEX["rgb333"], "#f8f8f8")
+        self.assertTrue(tabit._group_color_is_light("white"))
+        self.assertTrue(tabit._group_color_is_light("rgb333"))
+        self.assertFalse(tabit._group_color_is_light("rgb000"))
+        self.assertEqual(tabit._group_color_label("red"), "Red")
+        self.assertEqual(tabit._group_color_label("rgb000"), "#686868")
+        self.assertEqual(tabit._group_label("rgb123", {}), "#98C8F8")
+        self.assertEqual(tabit._group_label("rgb123", {"rgb123": "Lab"}), "Lab")
+
+        css = tabit.get_theme_css("tokyo-night").decode("utf-8")
+        for key in ("red", "rgb000", "rgb213", "rgb333"):
+            self.assertIn(f".group-bar.grp-{key}", css)
+            self.assertIn(f".sidebar row.group-header.grp-{key}", css)
+            self.assertIn(f".group-dot.grp-{key}", css)
+            self.assertIn(f"menuitem.grp-menu-item.grp-{key}", css)
+        self.assertIn(".sidebar row.group-header.grp-red .group-count { color: #f7768e; }", css)
+        self.assertIn("menuitem.grp-menu-item.grp-rgb000 { background-color: rgba(104, 104, 104, 0.08); color: #9c9c9c; }", css)
+        self.assertIn(".swatch-check.dark-text", css)
+
+        provider = tabit.Gtk.CssProvider()
+        provider.load_from_data(css.encode("utf-8"))
+
+    def test_new_group_color_uses_base_first_then_rgb(self):
+        rows = [types.SimpleNamespace(group_color=c) for c in tabit.GROUP_BASE_COLORS]
+        app = types.SimpleNamespace(_session_rows=lambda: rows)
+        picked = tabit.Tabit._new_group_color(app)
+        self.assertIn(picked, tabit.GROUP_RGB_COLORS)
+
+    def test_chat_tab_ops_groups_and_remote_new_with_group_name(self):
+        rows = [
+            types.SimpleNamespace(group_color="red", kind="term", title_text="t0", icon_name="ai"),
+            types.SimpleNamespace(group_color="rgb123", kind="term", title_text="t1", icon_name="ai"),
+        ]
+        saved_names = []
+        created_row = types.SimpleNamespace(group_color=None, kind="term", title_text="", icon_name="utilities-terminal-symbolic")
+        app = unittest.mock.Mock(
+            _group_names={"red": "Main"},
+            _collapsed_groups=set(),
+            _remote_send_on=True,
+        )
+        app._session_rows = lambda: rows
+        app._remote_call = lambda fn, timeout=None: fn()
+        app._remote_manage = lambda op, target, body: tabit.Tabit._remote_manage(app, op, target, body)
+        app._remote_manage_op = lambda op, target, body: tabit.Tabit._remote_manage_op(app, op, target, body)
+        app._remote_new = lambda body: tabit.Tabit._remote_new(app, body)
+        app._tg_row_id = lambda r: "new-1"
+        app._add_session = unittest.mock.Mock(return_value=created_row)
+        app._save_group_names = lambda: saved_names.append(dict(app._group_names))
+
+        self.assertEqual(tabit.Tabit._row_group_name(app, rows[1]), "#98C8F8")
+
+        code, out = tabit.Tabit._chat_tab_ops(app, "groups")
+        self.assertEqual(code, 200)
+        self.assertEqual(out["groups"], [
+            {"color": "red", "name": "Main"},
+            {"color": "rgb123", "name": "#98C8F8"},
+        ])
+        free_colors = [g["color"] for g in out["free"]]
+        self.assertNotIn("red", free_colors)
+        self.assertNotIn("rgb123", free_colors)
+        self.assertIn("rgb000", free_colors)
+        self.assertEqual(len(free_colors), 75)
+
+        with unittest.mock.patch.object(tabit.os.path, "isdir", return_value=True):
+            code, _ = tabit.Tabit._remote_new(app, {"kind": "shell", "group": "red", "group_name": "Dup"})
+            self.assertEqual(code, 409)
+            code, _ = tabit.Tabit._remote_new(app, {"kind": "shell", "group": "nope", "group_name": "Bad"})
+            self.assertEqual(code, 400)
+            code, _ = tabit.Tabit._remote_new(app, {"kind": "shell", "group": ["red"]})
+            self.assertEqual(code, 400)
+            code, _ = tabit.Tabit._remote_new(app, {"kind": "shell", "group": ["red"], "group_name": "x"})
+            self.assertEqual(code, 400)
+            code, _ = tabit.Tabit._remote_new(app, {"kind": "shell", "group": {"a": 1}, "group_name": "x"})
+            self.assertEqual(code, 400)
+            code, _ = tabit.Tabit._remote_new(app, {"kind": "shell", "group": "rgb000", "group_name": 123})
+            self.assertEqual(code, 400)
+            code, _ = tabit.Tabit._remote_new(app, {"kind": "shell", "group": "rgb000", "group_name": "x" * 41})
+            self.assertEqual(code, 400)
+            app._add_session.assert_not_called()
+
+            code, made = tabit.Tabit._remote_new(app, {"kind": "shell", "group": "rgb001", "group_name": "Research"})
+            self.assertEqual((code, made["id"]), (200, "new-1"))
+            self.assertEqual(app._group_names["rgb001"], "Research")
+            self.assertEqual(len(saved_names), 1)
+            app._remote_set_group.assert_called_once_with(created_row, "rgb001")
+
+    def test_remote_snapshot_color_hex_only_lists_rgb(self):
+        app = unittest.mock.Mock(
+            _group_names={},
+            _collapsed_groups=set(),
+            _remote_send_on=False,
+            _remote_files_on=False,
+            _REMOTE_TAB_TYPES={},
+        )
+        app._session_rows = lambda: []
+        app._load_ai_clis = lambda: []
+        app._claude_accounts = lambda: []
+        snap = tabit.Tabit._remote_snapshot(app)
+        self.assertIn("rgb000", snap["color_hex"])
+        self.assertEqual(snap["color_hex"]["rgb000"], "#686868")
+        self.assertNotIn("red", snap["color_hex"])

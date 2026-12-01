@@ -246,7 +246,9 @@ same as a menu in a Claude tab: a tap presses that option's number in the tab.
 - **One name, one group.** The chat has the tab's name and shows the tab's
   group under it, with the group's colour. Rename the chat and the tab is
   renamed. Rename or regroup the tab and the chat follows within 10 seconds.
-- **New chat** opens an AI tab in the group you pick, in the folder you
+- **New chat** opens an AI tab in the group you pick (or a new group
+  via **＋ New group…**, naming it and picking a free colour from the
+  13 classic and 64 RGB group colours), in the folder you
   pick. With no group picked, the tab is in no group. When Codex, Grok or
   Antigravity is installed, the form asks which AI. It remembers the
   last pick. With more than one login for Claude or Codex, it also asks which

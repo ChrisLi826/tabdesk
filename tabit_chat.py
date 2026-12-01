@@ -3541,7 +3541,16 @@ class ChatManager:
         cli = body.get("cli") or "claude"
         if cli not in MIRROR_CLIS:
             return 400, {"error": "the AI is one of: " + ", ".join(MIRROR_CLIS)}
-        want = {"kind": "ai", "cli": cli, "cwd": cwd, "group": body.get("group") or ""}
+        group = body.get("group")
+        if group is not None and not isinstance(group, str):
+            return 400, {"error": "unknown group colour"}
+        want = {"kind": "ai", "cli": cli, "cwd": cwd, "group": group or ""}
+        if "group_name" in body and body["group_name"] is not None:
+            gname = body["group_name"]
+            if not isinstance(gname, str) or len(gname.strip()) > 40:
+                return 400, {"error": "group name up to 40 characters"}
+            if gname.strip():
+                want["group_name"] = gname.strip()
         resume = body.get("resume")
         if resume is not None:
             if not (isinstance(resume, str) and re.fullmatch(r"[0-9a-f-]{36}", resume)):

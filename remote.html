@@ -161,6 +161,8 @@
   #sheet .chip.pill.sel { border-color: var(--fg); }
   #sheet .chip.pill .dot { width: 14px; height: 14px; border-radius: 50%; border: 1px solid var(--line); }
   #sheet .newg { flex-basis: 100%; font-size: calc(12px * var(--fs, 1)); color: var(--dim); margin-top: 6px; }
+  #sheet .morec { flex-basis: 100%; margin-top: 4px; }
+  #sheet .morec summary { margin-bottom: 6px; }
   #sheet .chip { width: 34px; height: 34px; border-radius: 50%; border: 2px solid transparent; padding: 0; }
   #sheet .chip.sel { border-color: var(--fg); }
   #sheet .danger { background: var(--red); color: #111; border: 0; font-weight: 600; }
@@ -382,7 +384,7 @@ function render(snap) {
   for (const g of snap.groups) {
     const rows = g.tabs.map((id) => byId[id]).filter(Boolean);
     html += `<details data-color="${esc(g.color)}"${openGroups.has(g.color) ? " open" : ""}>
-      <summary><span class="dot" style="background:var(--${esc(g.color)}, var(--gray))"></span>${esc(g.name)}<span class="n">${rows.length}</span>${snap.send ? `<button class="gmenu" data-color="${esc(g.color)}">⋯</button>` : ""}</summary>
+      <summary><span class="dot" style="background:${colorHex(g.color)}"></span>${esc(g.name)}<span class="n">${rows.length}</span>${snap.send ? `<button class="gmenu" data-color="${esc(g.color)}">⋯</button>` : ""}</summary>
       ${rows.map((t) => tabRow(t, false)).join("")}</details>`;
   }
   const loose = snap.tabs.filter((t) => !t.group);
@@ -851,6 +853,25 @@ async function manage(path, body) {
     return out;
   } catch (e) { alert(e.message || String(e)); return null; }
 }
+// group colours: classic CSS names use theme variables; 6-bit RGB keys resolve to hex
+const RGB_LVL = [0x68, 0x98, 0xc8, 0xf8];
+function colorHex(c) {
+  if (!c) return "var(--gray)";
+  if (!c.startsWith("rgb")) return `var(--${esc(c)}, var(--gray))`;
+  if (lastSnap && lastSnap.color_hex && lastSnap.color_hex[c]) return lastSnap.color_hex[c];
+  const m = /^rgb([0-3])([0-3])([0-3])$/.exec(c);
+  return m ? "#" + m.slice(1).map((n) => RGB_LVL[+n].toString(16).padStart(2, "0")).join("") : "var(--gray)";
+}
+const rgbChipsHtml = (list, cur) => {
+  const classic = list.filter((c) => !c.startsWith("rgb"));
+  const rgb = list.filter((c) => c.startsWith("rgb"));
+  const btn = (c) => {
+    const tip = c.startsWith("rgb") ? colorHex(c).toUpperCase() : c;
+    return `<button class="chip${c === cur ? " sel" : ""}" data-c="${esc(c)}" title="${esc(tip)}" style="background:${colorHex(c)}"></button>`;
+  };
+  return classic.map(btn).join("")
+    + (rgb.length ? `<details class="morec"${classic.length ? "" : " open"}><summary>More colours (${rgb.length})</summary><div class="chips">${rgb.map(btn).join("")}</div></details>` : "");
+};
 // groups in use by name (their colour as a dot), then the free colours
 // as plain chips for a new group
 const colorChips = (cur) => {
@@ -860,9 +881,9 @@ const colorChips = (cur) => {
     style="background:${dot}"></span>${esc(name)}</button>`;
   const free = lastSnap.colors.filter((c) => !used.has(c));
   return pill("", "transparent", "No group")
-    + lastSnap.colors.filter((c) => used.has(c)).map((c) => pill(c, `var(--${esc(c)})`, used.get(c))).join("")
+    + lastSnap.colors.filter((c) => used.has(c)).map((c) => pill(c, colorHex(c), used.get(c))).join("")
     + (free.length ? `<div class="newg">New group</div>` : "")
-    + free.map((c) => `<button class="chip${sel(c)}" data-c="${esc(c)}" title="${esc(c)}" style="background:var(--${esc(c)})"></button>`).join("");
+    + rgbChipsHtml(free, cur);
 };
 
 $("newbtn").onclick = () => newTab("");
@@ -1277,7 +1298,7 @@ function tabMenu(id) {
 // a group's ⋯: open a tab here, or change the group
 function groupAsk(g) {
   if (!g) return;
-  sheet(`<h3><span class="dot" style="display:inline-block;background:var(--${esc(g.color)})"></span> ${esc(g.name)}</h3>
+  sheet(`<h3><span class="dot" style="display:inline-block;background:${colorHex(g.color)}"></span> ${esc(g.name)}</h3>
     <div class="row"><button id="gnew" class="go">New tab here</button></div>
     <div class="row"><button id="gset">Group settings</button></div>
     <div class="row"><button id="gdone">Cancel</button></div>`);
@@ -1289,14 +1310,13 @@ function groupAsk(g) {
 // the colours no group has; cur (a group's own) shows as picked
 const freeChips = (cur) => {
   const used = new Set(lastSnap.groups.map((g) => g.color));
-  return lastSnap.colors.filter((c) => c === cur || !used.has(c)).map((c) =>
-    `<button class="chip${c === cur ? " sel" : ""}" data-c="${esc(c)}" title="${esc(c)}" style="background:var(--${esc(c)})"></button>`).join("");
+  return rgbChipsHtml(lastSnap.colors.filter((c) => c === cur || !used.has(c)), cur);
 };
 
 function groupMenu(g) {
   if (!g) return;
   const gp = `api/groups/${encodeURIComponent(g.color)}`;
-  sheet(`<h3><span class="dot" style="display:inline-block;background:var(--${esc(g.color)})"></span> ${esc(g.name)}</h3>
+  sheet(`<h3><span class="dot" style="display:inline-block;background:${colorHex(g.color)}"></span> ${esc(g.name)}</h3>
     <label for="gname">Name</label><input id="gname" value="${esc(g.name)}" maxlength="40">
     <div class="row"><button id="gsave" class="go">Rename</button></div>
     <label>Colour</label><div class="chips" id="gcol">${freeChips(g.color)}</div>

@@ -406,10 +406,10 @@ DEFAULT_AI_CLIS = [
     {"cli": "agy", "try": ["-c", "--continue"]},
 ]
 # used when user types a CLI not in the list
-APP_VERSION = "v2.4.1"
+APP_VERSION = "v2.4.2"
 # Taiwan main dish of the major version + a fresh snack or drink, picked at
 # release time (no public future pool). Display: v2.0.2 · Danzai Noodles + Mango Shaved Ice
-APP_CODENAME = "Railway Bento + Sweet Potato Balls"
+APP_CODENAME = "Railway Bento + Bubble Tea"
 _VERSION_CODENAME_SEP = " · "
 
 
@@ -635,6 +635,7 @@ AI_SESSION_FILES = {
     "agy": re.compile(
         r"/antigravity-cli/conversations/(%s)\.db$" % _UUID_RE),
 }
+GROK_SESSIONS_DIR = os.path.expanduser("~/.grok/sessions")   # <folder, quoted>/<id>/updates.jsonl
 # what a chat reads of an agy conversation (Antigravity CLI 1.5)
 AGY_TRANSCRIPT = os.path.expanduser(
     "~/.gemini/antigravity-cli/brain/%s/.system_generated/logs/transcript.jsonl")
@@ -1168,11 +1169,85 @@ HAS_SSH_TOOL = os.path.isdir(SSH_TOOL_DIR) and (os.path.isfile(SSH_TOOL_CONNECT_
 # quick commands shown in the terminal bottom bar (user-editable; empty
 # by default — add your own from the bar's edit button)
 DEFAULT_COMMANDS = []
-# tab-group colors (names match the .group-bar.grp-* CSS classes)
-GROUP_COLORS = [
-    "red", "orange", "yellow", "green", "teal", "cyan",
-    "blue", "indigo", "purple", "pink", "gray", "white", "brown"
-]
+# tab-group colors (names match the .group-bar.grp-* CSS classes):
+# 13 classic named colors kept for compatibility, plus 64 6-bit RGB colors
+# (2 bits per channel, lifted for readability on dark sidebars) = 77 groups.
+GROUP_BASE_COLORS = {
+    "red": "#f7768e",
+    "orange": "#ff9e64",
+    "yellow": "#e0af68",
+    "green": "#9ece6a",
+    "teal": "#1abc9c",
+    "cyan": "#7dcfff",
+    "blue": "#7aa2f7",
+    "indigo": "#c0caf5",
+    "purple": "#9d7cd8",
+    "pink": "#f38ba8",
+    "gray": "#a9b1d6",
+    "white": "#ffffff",
+    "brown": "#d19a66",
+}
+_GROUP_RGB_LEVELS = (0x68, 0x98, 0xC8, 0xF8)
+GROUP_RGB_COLORS = {
+    f"rgb{r}{g}{b}": (
+        f"#{_GROUP_RGB_LEVELS[r]:02x}"
+        f"{_GROUP_RGB_LEVELS[g]:02x}"
+        f"{_GROUP_RGB_LEVELS[b]:02x}"
+    )
+    for r in range(4) for g in range(4) for b in range(4)
+}
+GROUP_COLOR_HEX = {**GROUP_BASE_COLORS, **GROUP_RGB_COLORS}
+GROUP_COLORS = list(GROUP_COLOR_HEX.keys())
+
+
+def _group_color_is_light(color):
+    """Return True when a light group color needs dark foreground text."""
+    hx = GROUP_COLOR_HEX.get(color, "")
+    if len(hx) != 7 or not hx.startswith("#"):
+        return False
+    r, g, b = int(hx[1:3], 16), int(hx[3:5], 16), int(hx[5:7], 16)
+    return (0.299 * r + 0.587 * g + 0.114 * b) >= 200
+
+
+def _group_color_label(color):
+    """Human-readable label for a group colour key."""
+    if color in GROUP_RGB_COLORS:
+        return GROUP_RGB_COLORS[color].upper()
+    return color.capitalize() if color else ""
+
+
+def _group_label(color, names=None):
+    """Display name for a group colour: its custom name, or a readable label."""
+    if not color:
+        return ""
+    return (names.get(color) if names else None) or _group_color_label(color)
+
+
+def _build_group_color_css():
+    """Generate CSS rules for all classic and 6-bit RGB group colors."""
+    bars, headers, dots, menus = [], [], [], []
+    for name, hx in GROUP_COLOR_HEX.items():
+        r, g, b = int(hx[1:3], 16), int(hx[3:5], 16), int(hx[5:7], 16)
+        lum = 0.299 * r + 0.587 * g + 0.114 * b
+        if lum < 130:
+            tr, tg, tb = (min(255, int(v + (255 - v) * 0.35)) for v in (r, g, b))
+            text_hx = f"#{tr:02x}{tg:02x}{tb:02x}"
+        else:
+            text_hx = hx
+        bars.append(f".group-bar.grp-{name} {{ background-color: {hx}; }}")
+        headers.append(
+            f".sidebar row.group-header.grp-{name} {{ background: rgba({r}, {g}, {b}, 0.08); }}\n"
+            f".sidebar row.group-header.grp-{name}:hover {{ background: rgba({r}, {g}, {b}, 0.15); }}\n"
+            f".sidebar row.group-header.grp-{name} .group-name,\n"
+            f".sidebar row.group-header.grp-{name} .group-chevron,\n"
+            f".sidebar row.group-header.grp-{name} .group-count {{ color: {text_hx}; }}"
+        )
+        dots.append(f".group-dot.grp-{name} {{ background-color: {hx}; }}")
+        menus.append(
+            f"menuitem.grp-menu-item.grp-{name} "
+            f"{{ background-color: rgba({r}, {g}, {b}, 0.08); color: {text_hx}; }}"
+        )
+    return "\n".join(bars), "\n".join(headers), "\n".join(dots), "\n".join(menus)
 COLOR_SCHEMES = {
     "tokyo-night": {
         "name": "Tokyo Night",
@@ -1317,6 +1392,7 @@ def get_theme_css(theme_key):
     ui_sz = min(24, max(6, int(settings.get("ui_font_size", 10))))
     sz_sub = max(6, ui_sz - 2)
     sz_btn = max(7, ui_sz - 1)
+    grp_bar_css, grp_hdr_css, grp_dot_css, grp_menu_css = _build_group_color_css()
     css_text = f"""
 .sidebar {{ background-color: {s['sidebar_bg']}; border-right: 1px solid {s['border']}; }}
 .sidebar.sidebar-on-right {{
@@ -1364,102 +1440,14 @@ def get_theme_css(theme_key):
 }}
 .drag-ghost label {{ font-size: {ui_sz}pt; color: {s['text']}; }}
 .group-bar {{ background-color: transparent; border-radius: 2px; }}
-.group-bar.grp-red     {{ background-color: #f7768e; }}
-.group-bar.grp-orange  {{ background-color: #ff9e64; }}
-.group-bar.grp-yellow  {{ background-color: #e0af68; }}
-.group-bar.grp-green   {{ background-color: #9ece6a; }}
-.group-bar.grp-teal    {{ background-color: #1abc9c; }}
-.group-bar.grp-cyan    {{ background-color: #7dcfff; }}
-.group-bar.grp-blue    {{ background-color: #7aa2f7; }}
-.group-bar.grp-indigo  {{ background-color: #c0caf5; }}
-.group-bar.grp-purple  {{ background-color: #9d7cd8; }}
-.group-bar.grp-pink    {{ background-color: #f38ba8; }}
-.group-bar.grp-gray    {{ background-color: #a9b1d6; }}
-.group-bar.grp-white   {{ background-color: #ffffff; }}
-.group-bar.grp-brown   {{ background-color: #d19a66; }}
+{grp_bar_css}
 .sidebar row.group-header {{ border-radius: 6px; padding: 4px 6px 4px 4px; margin-bottom: 2px; }}
 /* Only name/chevron/count use group tint — never AI status glyphs/numbers */
 .sidebar row.group-header .group-name,
 .sidebar row.group-header .group-chevron,
 .sidebar row.group-header .group-count {{ font-size: {sz_sub}pt; font-weight: 600; }}
 
-.sidebar row.group-header.grp-red     {{ background: rgba(247, 118, 142, 0.08); }}
-.sidebar row.group-header.grp-red:hover {{ background: rgba(247, 118, 142, 0.15); }}
-.sidebar row.group-header.grp-red .group-name,
-.sidebar row.group-header.grp-red .group-chevron,
-.sidebar row.group-header.grp-red .group-count {{ color: #f7768e; }}
-
-.sidebar row.group-header.grp-orange  {{ background: rgba(255, 158, 100, 0.08); }}
-.sidebar row.group-header.grp-orange:hover {{ background: rgba(255, 158, 100, 0.15); }}
-.sidebar row.group-header.grp-orange .group-name,
-.sidebar row.group-header.grp-orange .group-chevron,
-.sidebar row.group-header.grp-orange .group-count {{ color: #ff9e64; }}
-
-.sidebar row.group-header.grp-yellow  {{ background: rgba(224, 175, 104, 0.08); }}
-.sidebar row.group-header.grp-yellow:hover {{ background: rgba(224, 175, 104, 0.15); }}
-.sidebar row.group-header.grp-yellow .group-name,
-.sidebar row.group-header.grp-yellow .group-chevron,
-.sidebar row.group-header.grp-yellow .group-count {{ color: #e0af68; }}
-
-.sidebar row.group-header.grp-green   {{ background: rgba(158, 206, 106, 0.08); }}
-.sidebar row.group-header.grp-green:hover {{ background: rgba(158, 206, 106, 0.15); }}
-.sidebar row.group-header.grp-green .group-name,
-.sidebar row.group-header.grp-green .group-chevron,
-.sidebar row.group-header.grp-green .group-count {{ color: #9ece6a; }}
-
-.sidebar row.group-header.grp-teal    {{ background: rgba(26, 188, 156, 0.08); }}
-.sidebar row.group-header.grp-teal:hover {{ background: rgba(26, 188, 156, 0.15); }}
-.sidebar row.group-header.grp-teal .group-name,
-.sidebar row.group-header.grp-teal .group-chevron,
-.sidebar row.group-header.grp-teal .group-count {{ color: #1abc9c; }}
-
-.sidebar row.group-header.grp-cyan    {{ background: rgba(125, 207, 255, 0.08); }}
-.sidebar row.group-header.grp-cyan:hover {{ background: rgba(125, 207, 255, 0.15); }}
-.sidebar row.group-header.grp-cyan .group-name,
-.sidebar row.group-header.grp-cyan .group-chevron,
-.sidebar row.group-header.grp-cyan .group-count {{ color: #7dcfff; }}
-
-.sidebar row.group-header.grp-blue    {{ background: rgba(122, 162, 247, 0.08); }}
-.sidebar row.group-header.grp-blue:hover {{ background: rgba(122, 162, 247, 0.15); }}
-.sidebar row.group-header.grp-blue .group-name,
-.sidebar row.group-header.grp-blue .group-chevron,
-.sidebar row.group-header.grp-blue .group-count {{ color: #7aa2f7; }}
-
-.sidebar row.group-header.grp-indigo  {{ background: rgba(192, 202, 245, 0.08); }}
-.sidebar row.group-header.grp-indigo:hover {{ background: rgba(192, 202, 245, 0.15); }}
-.sidebar row.group-header.grp-indigo .group-name,
-.sidebar row.group-header.grp-indigo .group-chevron,
-.sidebar row.group-header.grp-indigo .group-count {{ color: #c0caf5; }}
-
-.sidebar row.group-header.grp-purple  {{ background: rgba(157, 124, 216, 0.08); }}
-.sidebar row.group-header.grp-purple:hover {{ background: rgba(157, 124, 216, 0.15); }}
-.sidebar row.group-header.grp-purple .group-name,
-.sidebar row.group-header.grp-purple .group-chevron,
-.sidebar row.group-header.grp-purple .group-count {{ color: #9d7cd8; }}
-
-.sidebar row.group-header.grp-pink    {{ background: rgba(243, 139, 168, 0.08); }}
-.sidebar row.group-header.grp-pink:hover {{ background: rgba(243, 139, 168, 0.15); }}
-.sidebar row.group-header.grp-pink .group-name,
-.sidebar row.group-header.grp-pink .group-chevron,
-.sidebar row.group-header.grp-pink .group-count {{ color: #f38ba8; }}
-
-.sidebar row.group-header.grp-gray    {{ background: rgba(169, 177, 214, 0.08); }}
-.sidebar row.group-header.grp-gray:hover {{ background: rgba(169, 177, 214, 0.15); }}
-.sidebar row.group-header.grp-gray .group-name,
-.sidebar row.group-header.grp-gray .group-chevron,
-.sidebar row.group-header.grp-gray .group-count {{ color: #a9b1d6; }}
-
-.sidebar row.group-header.grp-white   {{ background: rgba(255, 255, 255, 0.08); }}
-.sidebar row.group-header.grp-white:hover {{ background: rgba(255, 255, 255, 0.15); }}
-.sidebar row.group-header.grp-white .group-name,
-.sidebar row.group-header.grp-white .group-chevron,
-.sidebar row.group-header.grp-white .group-count {{ color: #ffffff; }}
-
-.sidebar row.group-header.grp-brown   {{ background: rgba(209, 154, 102, 0.08); }}
-.sidebar row.group-header.grp-brown:hover {{ background: rgba(209, 154, 102, 0.15); }}
-.sidebar row.group-header.grp-brown .group-name,
-.sidebar row.group-header.grp-brown .group-chevron,
-.sidebar row.group-header.grp-brown .group-count {{ color: #d19a66; }}
+{grp_hdr_css}
 
 /* Selected row: title chrome → white; agent status keeps status colors below */
 .sidebar row:selected label,
@@ -1471,19 +1459,7 @@ def get_theme_css(theme_key):
     color: #ffffff;
 }}
 .group-dot {{ border-radius: 50%; }}
-.group-dot.grp-red     {{ background-color: #f7768e; }}
-.group-dot.grp-orange  {{ background-color: #ff9e64; }}
-.group-dot.grp-yellow  {{ background-color: #e0af68; }}
-.group-dot.grp-green   {{ background-color: #9ece6a; }}
-.group-dot.grp-teal    {{ background-color: #1abc9c; }}
-.group-dot.grp-cyan    {{ background-color: #7dcfff; }}
-.group-dot.grp-blue    {{ background-color: #7aa2f7; }}
-.group-dot.grp-indigo  {{ background-color: #c0caf5; }}
-.group-dot.grp-purple  {{ background-color: #9d7cd8; }}
-.group-dot.grp-pink    {{ background-color: #f38ba8; }}
-.group-dot.grp-gray    {{ background-color: #a9b1d6; }}
-.group-dot.grp-white   {{ background-color: #ffffff; }}
-.group-dot.grp-brown   {{ background-color: #d19a66; }}
+{grp_dot_css}
 .sidebar row .close {{ opacity: 0; }}
 .sidebar row:hover .close, .sidebar row:selected .close {{ opacity: 1; }}
 .sidebar button {{ background: transparent; border: none; border-radius: 6px;
@@ -1811,19 +1787,11 @@ scrollbar.term-scroll slider:active {{ background-color: {s['slider_active']}; }
     margin: 0;
     padding: 0;
 }}
-menuitem.grp-menu-item.grp-red {{ background-color: rgba(247, 118, 142, 0.08); color: #f7768e; }}
-menuitem.grp-menu-item.grp-orange {{ background-color: rgba(255, 158, 100, 0.08); color: #ff9e64; }}
-menuitem.grp-menu-item.grp-yellow {{ background-color: rgba(224, 175, 104, 0.08); color: #e0af68; }}
-menuitem.grp-menu-item.grp-green {{ background-color: rgba(158, 206, 106, 0.08); color: #9ece6a; }}
-menuitem.grp-menu-item.grp-teal {{ background-color: rgba(26, 188, 156, 0.08); color: #1abc9c; }}
-menuitem.grp-menu-item.grp-cyan {{ background-color: rgba(125, 207, 255, 0.08); color: #7dcfff; }}
-menuitem.grp-menu-item.grp-blue {{ background-color: rgba(122, 162, 247, 0.08); color: #7aa2f7; }}
-menuitem.grp-menu-item.grp-indigo {{ background-color: rgba(192, 202, 245, 0.08); color: #c0caf5; }}
-menuitem.grp-menu-item.grp-purple {{ background-color: rgba(157, 124, 216, 0.08); color: #9d7cd8; }}
-menuitem.grp-menu-item.grp-pink {{ background-color: rgba(243, 139, 168, 0.08); color: #f38ba8; }}
-menuitem.grp-menu-item.grp-gray {{ background-color: rgba(169, 177, 214, 0.08); color: #a9b1d6; }}
-menuitem.grp-menu-item.grp-white {{ background-color: rgba(255, 255, 255, 0.08); color: #ffffff; }}
-menuitem.grp-menu-item.grp-brown {{ background-color: rgba(209, 154, 102, 0.08); color: #d19a66; }}
+.swatch-check.dark-text {{
+    color: #111111;
+    text-shadow: none;
+}}
+{grp_menu_css}
 menuitem.grp-menu-item:hover {{ background-color: {s['selection']}; color: #ffffff; }}
 .group-dot.grp-none {{ background-color: rgba(255, 255, 255, 0.12); border: 1px dashed rgba(255, 255, 255, 0.4); }}
 """
@@ -3339,6 +3307,10 @@ class Tabit(Gtk.Window):
                     r.tg_id = s["tg"]
                 if r is not None and s.get("hunt"):
                     r.ai_hunt = True
+                if r is not None and isinstance(s.get("ai_sessions"), dict):
+                    r.ai_sessions = {k: v for k, v in s["ai_sessions"].items()
+                                     if isinstance(k, str) and isinstance(v, str)
+                                     and re.fullmatch(_UUID_RE, v)}
                 # A short name is an address. The dialog will not hand
                 # out a duplicate, but a hand-edited or hand-copied
                 # sessions.json can, and then a task typed on a phone
@@ -3542,6 +3514,8 @@ class Tabit(Gtk.Window):
                 entry["tgname"] = r.tg_name
             if getattr(r, "ai_hunt", False):
                 entry["hunt"] = True
+            if getattr(r, "ai_sessions", None):
+                entry["ai_sessions"] = dict(r.ai_sessions)   # each AI's conversation, for a switch back
             if getattr(r, "_asleep", False):
                 entry["asleep"] = True      # restored asleep: it wakes when opened
             data.append(entry)
@@ -6180,8 +6154,11 @@ if (data !== null) {{
 
     def _new_group_color(self):
         used = {getattr(r, "group_color", None) for r in self._session_rows()}
-        free = [c for c in GROUP_COLORS if c not in used]
-        return random.choice(free or GROUP_COLORS)
+        free_base = [c for c in GROUP_BASE_COLORS if c not in used]
+        if free_base:
+            return random.choice(free_base)
+        free_rgb = [c for c in GROUP_RGB_COLORS if c not in used]
+        return random.choice(free_rgb or GROUP_COLORS)
 
     def _group_with(self, dragged, target):
         color = getattr(target, "group_color", None)
@@ -6227,7 +6204,7 @@ if (data !== null) {{
         dot.get_style_context().add_class("group-dot")
         dot.get_style_context().add_class("grp-" + color)
         box.pack_start(dot, False, False, 0)
-        name = self._group_names.get(color) or color.capitalize()
+        name = _group_label(color, self._group_names)
         name_lbl = Gtk.Label(label=name.upper(), xalign=0)
         name_lbl.get_style_context().add_class("group-name")
         box.pack_start(name_lbl, False, False, 0)
@@ -6489,7 +6466,7 @@ if (data !== null) {{
         return True
 
     def _build_color_swatch_grid(self, current_color, on_select=None, include_none=False):
-        """Build a unified, spacious 2-row circular color swatch grid with in-use badges and checkmarks."""
+        """Build classic 2-row color swatches plus an expandable 6-bit RGB grid."""
         used_colors = {getattr(r, "group_color", None) for r in self._session_rows()
                        if getattr(r, "group_color", None) and getattr(r, "group_color", None) != current_color}
 
@@ -6499,16 +6476,10 @@ if (data !== null) {{
         color_box.pack_start(row1, False, False, 0)
         color_box.pack_start(row2, False, False, 0)
 
-        colors_to_show = list(GROUP_COLORS)
-        if include_none:
-            colors_to_show.insert(0, None)
-
         swatches = {}
         active_color = [current_color]
 
-        half = (len(colors_to_show) + 1) // 2
-        for idx, c in enumerate(colors_to_show):
-            target_row = row1 if idx < half else row2
+        def add_swatch(target_row, c, size):
             btn = Gtk.Button()
             btn.set_can_focus(False)
             btn.get_style_context().add_class("color-swatch")
@@ -6516,15 +6487,15 @@ if (data !== null) {{
             if c is None:
                 btn.set_tooltip_text("None (Ungrouped)")
             elif c in used_colors:
-                name = self._group_names.get(c, c.capitalize())
+                name = _group_label(c, self._group_names)
                 btn.set_tooltip_text(f"{name} (In use)")
             else:
-                name = self._group_names.get(c, c.capitalize())
+                name = _group_label(c, self._group_names)
                 btn.set_tooltip_text(name)
 
             overlay = Gtk.Overlay()
             dot = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
-            dot.set_size_request(22, 22)
+            dot.set_size_request(size, size)
             dot.set_valign(Gtk.Align.CENTER)
             dot.set_halign(Gtk.Align.CENTER)
             dot.get_style_context().add_class("group-dot")
@@ -6534,11 +6505,7 @@ if (data !== null) {{
                 dot.get_style_context().add_class("grp-" + c)
 
             is_selected = (current_color == c)
-            symbol = ""
-            if c is None:
-                symbol = "✕" if is_selected else ""
-            else:
-                symbol = "✔" if is_selected else ""
+            symbol = ("✕" if c is None else "✔") if is_selected else ""
 
             check = Gtk.Label(label=symbol)
             check.set_xalign(0.5)
@@ -6546,7 +6513,7 @@ if (data !== null) {{
             check.set_valign(Gtk.Align.CENTER)
             check.set_halign(Gtk.Align.CENTER)
             check.get_style_context().add_class("swatch-check")
-            if c == "white":
+            if c and _group_color_is_light(c):
                 check.get_style_context().add_class("dark-text")
             dot.pack_start(check, True, True, 0)
             overlay.add(dot)
@@ -6570,10 +6537,7 @@ if (data !== null) {{
                             d_box = ov.get_children()[0]
                             for child in d_box.get_children():
                                 if isinstance(child, Gtk.Label):
-                                    if k is None:
-                                        child.set_text("✕" if k == target_c else "")
-                                    else:
-                                        child.set_text("✔" if k == target_c else "")
+                                    child.set_text(("✕" if k is None else "✔") if k == target_c else "")
                     if on_select:
                         on_select(target_c)
                 return on_click
@@ -6581,6 +6545,25 @@ if (data !== null) {{
             btn.connect("clicked", make_click_handler(c))
             swatches[c] = btn
             target_row.pack_start(btn, False, False, 0)
+
+        base_colors = list(GROUP_BASE_COLORS)
+        if include_none:
+            base_colors.insert(0, None)
+        half = (len(base_colors) + 1) // 2
+        for idx, c in enumerate(base_colors):
+            add_swatch(row1 if idx < half else row2, c, 22)
+
+        rgb_keys = list(GROUP_RGB_COLORS)
+        expander = Gtk.Expander(label=f"More colors ({len(rgb_keys)})")
+        expander.set_expanded(current_color in GROUP_RGB_COLORS)
+        rgb_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4, margin_top=4)
+        for start in range(0, len(rgb_keys), 8):
+            rgb_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+            for c in rgb_keys[start:start + 8]:
+                add_swatch(rgb_row, c, 20)
+            rgb_box.pack_start(rgb_row, False, False, 0)
+        expander.add(rgb_box)
+        color_box.pack_start(expander, False, False, 0)
 
         return color_box, active_color
 
@@ -6600,7 +6583,7 @@ if (data !== null) {{
         # Name row (Entry + OK button)
         name_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         entry = Gtk.Entry(text=self._group_names.get(color, ""), width_chars=16)
-        entry.set_placeholder_text(color.capitalize())
+        entry.set_placeholder_text(_group_color_label(color))
         ok = Gtk.Button(label="OK")
         ok.get_style_context().add_class("suggested-action")
         name_box.pack_start(entry, True, True, 0)
@@ -8117,7 +8100,7 @@ if (data !== null) {{
         color = getattr(row, "group_color", None)
         if not color:
             return ""
-        return (self._group_names.get(color) or color).upper()
+        return _group_label(color, self._group_names).upper()
 
     @staticmethod
     def _agent_notify_title(group, title):
@@ -11620,22 +11603,37 @@ if (data !== null) {{
                 submenu.append(none_it)
 
                 cur_color = getattr(row, "group_color", None)
-                for color in GROUP_COLORS:
+
+                def add_color_item(target_menu, color):
                     gname = self._group_names.get(color, "")
-                    label_text = color.capitalize()
-                    if gname and gname.lower() != color.lower():
-                        label_text = f"{color.capitalize()} ({gname})"
+                    base = _group_color_label(color)
+                    label_text = base
+                    if gname and gname.lower() != base.lower():
+                        label_text = f"{base} ({gname})"
                     if color in used_colors:
                         label_text += "  [In use]"
                     if color == cur_color:
                         label_text = "✓ " + label_text
-
                     it = Gtk.MenuItem(label=label_text)
                     it.get_style_context().add_class("grp-menu-item")
                     it.get_style_context().add_class("grp-" + color)
                     it.connect("activate",
                                lambda _i, c=color: self._set_group(row, c))
-                    submenu.append(it)
+                    target_menu.append(it)
+
+                for color in GROUP_BASE_COLORS:
+                    add_color_item(submenu, color)
+                for color in GROUP_RGB_COLORS:
+                    if color in used_colors or color == cur_color:
+                        add_color_item(submenu, color)
+                more_rgb = [c for c in GROUP_RGB_COLORS if c not in used_colors and c != cur_color]
+                if more_rgb:
+                    more_item = Gtk.MenuItem(label=f"More colors ({len(more_rgb)})")
+                    more_sub = Gtk.Menu()
+                    for color in more_rgb:
+                        add_color_item(more_sub, color)
+                    more_item.set_submenu(more_sub)
+                    submenu.append(more_item)
                 group_item.set_submenu(submenu)
                 menu.append(group_item)
             menu.show_all()
@@ -12846,6 +12844,7 @@ if (data !== null) {{
                 "send": self._remote_send_on, "files": self._remote_files_on,
                 "connect": bool(HAS_SSH_TOOL),
                 "colors": list(GROUP_COLORS),
+                "color_hex": dict(GROUP_RGB_COLORS),
                 "clis": [e["cli"] for e in self._load_ai_clis()]
                 if self._remote_send_on else [],
                 "accounts": [n for n, _c in self._claude_accounts()]
@@ -12952,7 +12951,7 @@ if (data !== null) {{
             return 200, {"ok": True, "kept": kept} if kept else {"ok": True}
         if op == "group":
             color = body.get("color")
-            if color is not None and color not in GROUP_COLORS:
+            if color is not None and (not isinstance(color, str) or color not in GROUP_COLOR_HEX):
                 return 400, {"error": "unknown group colour"}
             self._remote_set_group(row, color)
             return 200, {"ok": True}
@@ -12999,6 +12998,20 @@ if (data !== null) {{
                 return 400, {"error": "name of 1 to 80 characters"}
         else:
             name = None
+        raw_color = body.get("group")
+        if raw_color is not None and not isinstance(raw_color, str):
+            return 400, {"error": "unknown group colour"}
+        color = raw_color or ""
+        gname = body.get("group_name")
+        if gname is not None:
+            if not isinstance(gname, str) or len(gname.strip()) > 40:
+                return 400, {"error": "group name up to 40 characters"}
+            gname = gname.strip()
+            if gname:
+                if color not in GROUP_COLOR_HEX:
+                    return 400, {"error": "unknown group colour"}
+                if any(getattr(r, "group_color", None) == color for r in self._session_rows()):
+                    return 409, {"error": "that colour already has a group"}
         row = None
         where = ""
         if kind in ("shell", "command", "ai"):
@@ -13089,8 +13102,10 @@ if (data !== null) {{
             return 400, {"error": "kind must be shell, ai, serial or connect"}
         if row is None:
             return 500, {"error": "tabit could not open it"}
-        color = body.get("group")
-        if color in GROUP_COLORS:
+        if color in GROUP_COLOR_HEX:
+            if gname:
+                self._group_names[color] = gname
+                self._save_group_names()
             self._remote_set_group(row, color)
         if name:
             self._set_tab_name(row, name)
@@ -13107,14 +13122,14 @@ if (data !== null) {{
     def _remote_group_op(self, color, body):
         rows = self._session_rows()
         used = {getattr(r, "group_color", None) for r in rows}
-        if color not in GROUP_COLORS:
+        if not isinstance(color, str) or color not in GROUP_COLOR_HEX:
             return 404, {"error": "no such group"}
         # every check before the first change: no half-done answer
         name = body.get("name")
         if "name" in body and (not isinstance(name, str) or len(name.strip()) > 40):
             return 400, {"error": "name up to 40 characters"}
         new = body.get("color", color)
-        if new not in GROUP_COLORS:
+        if not isinstance(new, str) or new not in GROUP_COLOR_HEX:
             return 400, {"error": "unknown group colour"}
         if new != color and new in used:
             return 409, {"error": "that colour has a group"}
@@ -13591,8 +13606,8 @@ if (data !== null) {{
         if action == "send":
             text = body.get("text")
             if (not isinstance(text, str) or not self._tg_safe_text(text).strip()
-                    or len(text) > 8000):
-                return 400, {"error": "text must be 1..8000 characters"}
+                    or len(text) > 20000):        # a chat's handoff to another AI is up to about 14000
+                return 400, {"error": "text must be 1..20000 characters"}
             self._tg_inject(row, text)
         elif action == "type":
             # keyboard mode: what was typed, as typed, no Enter; control
@@ -13996,7 +14011,7 @@ if (data !== null) {{
                                 self._ai_cli_path_of(row.argv)[0]) or "",
                             "effort": self._ai_effort_of(row.argv),
                             "title": getattr(row, "title_text", "") or "",
-                            "group": (self._group_names.get(color) or color.capitalize()) if color else "",
+                            "group": _group_label(color, self._group_names) if color else "",
                             "color": color})
             return out
         res = self._remote_call(work)
@@ -14056,7 +14071,7 @@ if (data !== null) {{
 
     def _chat_tab_ops(self, op, target=None, body=None):
         """For a chat: manage tabs the way the phone does. op: groups | new |
-        close | rename | account | model | sessions | wake. Gives (code, body). A new tab with
+        close | rename | account | model | sessions | wake | switch. Gives (code, body). A new tab with
         no group asked for stays out of groups."""
         body = dict(body or {})
         if op == "model":
@@ -14077,8 +14092,12 @@ if (data !== null) {{
                 for r in self._session_rows():
                     c = getattr(r, "group_color", None)
                     if c and c not in used:
-                        used[c] = self._group_names.get(c) or c.capitalize()
-                return 200, {"groups": [{"color": c, "name": n} for c, n in used.items()]}
+                        used[c] = _group_label(c, self._group_names)
+                free = [c for c in GROUP_COLORS if c not in used]
+                return 200, {
+                    "groups": [{"color": c, "name": n} for c, n in used.items()],
+                    "free": [{"color": c, "hex": GROUP_COLOR_HEX[c]} for c in free],
+                }
             if op in ("new", "close", "rename", "account"):
                 return self._remote_manage(op, target, body)
             if op == "wake":                 # an AI tab whose AI ended: start it again, going on
@@ -14090,6 +14109,12 @@ if (data !== null) {{
                 elif getattr(row, "_asleep", False):
                     row._wake_on_exit = True    # still on its way to sleep: wakes once it has
                 return 200, {"ok": True}
+            if op == "switch":               # another AI in the same tab
+                row = self._tg_row_by_id(target)
+                if row is None or not _is_ai_icon(getattr(row, "icon_name", None)):
+                    return 404, {"error": "that is not an AI tab"}
+                why, resumed = self._ai_switch_cli(row, body.get("cli"))
+                return (409, {"error": why}) if why else (200, {"ok": True, "resumed": resumed})
             return 404, {"error": "unknown action"}
         def from_chat():
             self._from_chat = True       # a chat may open a tab that skips permission questions; the phone page may not
@@ -15882,6 +15907,115 @@ if (data !== null) {{
         got = re.findall(_UUID_RE, " ".join(getattr(row, "argv", None) or []))
         return got[-1] if got else None
 
+    def _ai_current_sid(self, row, prog):
+        """The conversation this AI tab's `prog` is in, or None before its
+        first message."""
+        argv = getattr(row, "argv", None) or []
+        if prog == "codex":
+            # its session is named after a turn; one with a file has spoken
+            tx = self._codex_rollout(list(argv) + self._codex_notified(row))
+            return (re.findall(_UUID_RE, os.path.basename(tx)) or [None])[-1]
+        if prog == "agy":
+            # the conversation its agy holds open; one with a file has spoken
+            tx = self._agy_tab_transcript(self._tg_row_id(row), list(argv),
+                                          self._ai_tmux_unwrap(argv)[1], getattr(row, "pid", None))
+            return (re.findall(_UUID_RE, tx) or [None])[-1]
+        return self._ai_session_of(row)
+
+    @classmethod
+    def _ai_session_saved(cls, prog, cwd, sid):
+        """Whether `prog` saved conversation `sid` of folder `cwd`: only one
+        that got a message can be resumed. Codex's and agy's id is only
+        known once it has a file."""
+        if prog == "claude":
+            return cls._claude_session_saved(cwd, sid)
+        if prog == "grok":
+            return any(os.path.isfile(os.path.join(GROK_SESSIONS_DIR, urllib.parse.quote(p, safe=""), sid,
+                                                   "updates.jsonl"))
+                       for p in (cwd, os.path.realpath(cwd)))
+        return True
+
+    def _ai_switch_cli(self, row, tool):
+        """GTK thread: run another AI in this tab, in the same folder: the old
+        one stops, the new one starts on its own last conversation of this
+        tab, or a new one. Gives (None, resumed) when under way, else
+        (why not, False). Each AI's conversation is kept in row.ai_sessions,
+        so switching back goes on with it."""
+        argv = getattr(row, "argv", None) or []
+        got = self._ai_cli_path_of(argv)
+        old = self._chat_cli_of(row)
+        if getattr(row, "kind", None) != "term" or not got or not old:
+            return "that is not an AI tab", False
+        entry = next((e for e in self._load_ai_clis()
+                      if os.path.basename(str(e["cli"]).rstrip("/")) == tool), None)
+        if entry is None or tool not in ("claude", "codex", "grok", "agy"):
+            return "pick an AI from tabit's list", False
+        names = {"claude": "Claude", "codex": "Codex", "grok": "Grok", "agy": "Antigravity"}
+        if tool == old:
+            return f"it runs {names[tool]} already", False
+        if getattr(row, "_respawn", None):
+            return "it is switching already: wait a moment", False
+        gone = getattr(row, "dead", False)
+        if getattr(row, "_asleep", False) and not gone:
+            return "it is going to sleep: try again in a moment", False
+        status = getattr(row, "agent_status", None)
+        if not gone:
+            if status == "working":
+                return f"{names[old]} is working: switch when it stops", False
+            if status == "blocked":
+                return f"{names[old]} is asking something: answer it first", False
+            if status == "background":
+                return "background work still runs: switch when it is done", False
+        sessions = dict(getattr(row, "ai_sessions", None) or {})
+        sid = self._ai_current_sid(row, old)
+        if sid and self._ai_session_saved(old, got[1], sid):
+            sessions[old] = sid
+        else:
+            sessions.pop(old, None)         # it never got a message: nothing to go back to
+        resume = sessions.get(tool)
+        if resume and (resume in self._ai_session_ids_in_use() or (
+                self._ai_is_claude(tool) and self._ai_session_open_elsewhere(resume))):
+            resume = None                   # open in another tab: a new one here
+        run = entry["cli"]
+        launch, stored, _icon = self._ai_launch_pair(
+            run, got[1], list(entry.get("try") or []),
+            bypass=bool(self._load_settings().get("ai_claude_bypass")) and self._ai_is_claude(run),
+            tmux=self._ai_tmux_unwrap(argv)[1] is not None,
+            continue_now=bool(resume), resume_later=True, resume_id=resume,
+            new_sid=(str(uuid.uuid4()) if not resume and self._ai_takes_new_id(run) else None))
+        old_tmux = getattr(row, "_live_tmux", None)
+        row._respawn = (launch, got[1], got[0], run)
+        row._respawn_note = f"switching to {names[tool]}"
+        row.argv = stored
+        row.ai_hunt = True                  # a new codex or agy names its id with the first message
+        row.ai_sessions = sessions
+        row._agent_hook_scan = None
+        row._agent_hook_seen = None
+        row._woke_at = time.monotonic()     # a chat holds its lines until it is up: _ai_waking
+        row._last_busy = time.time()
+        # what the hooks of an earlier run under the same tmux name wrote
+        # says "idle": the new one writes its own once up (as _ai_wake)
+        key = self._agent_hook_key(row) if tool in ("claude", "grok") else None
+        for name in (key, key + ".bg") if key else ():
+            try:
+                os.unlink(os.path.join(AGENT_HOOK_DIR, name))
+            except OSError:
+                pass
+        if gone:                          # ended or asleep: nothing to stop
+            row._asleep = row.dead = row._died_young = False
+            row._wake_on_exit = False
+            row.get_style_context().remove_class("dead")
+            self._ai_respawn(row)
+        elif old_tmux:
+            _tmux_kill_session(old_tmux)    # its attach ends, and the tab with it
+        elif getattr(row, "pid", None):
+            try:
+                os.killpg(row.pid, signal.SIGHUP)
+            except OSError:
+                os.kill(row.pid, signal.SIGHUP)
+        self._save_sessions_soon()
+        return None, bool(resume)
+
     def _ai_switch_account(self, row, name, model=None, effort=None):
         """GTK thread: go on with this Claude or Codex tab's conversation
         under account `name` ("" = Default), `model` ("" = the program's
@@ -15923,17 +16057,7 @@ if (data !== null) {{
             return f"{who} is asking something: answer it first"
         if status == "background":
             return "background work still runs: switch when it is done"
-        if prog == "codex":
-            # its session is named after a turn; one with a file has spoken
-            tx = self._codex_rollout(list(argv) + self._codex_notified(row))
-            sid = (re.findall(_UUID_RE, os.path.basename(tx)) or [None])[-1]
-        elif prog == "agy":
-            # the conversation its agy holds open; one with a file has spoken
-            tx = self._agy_tab_transcript(self._tg_row_id(row), list(argv),
-                                          self._ai_tmux_unwrap(argv)[1], getattr(row, "pid", None))
-            sid = (re.findall(_UUID_RE, tx) or [None])[-1]
-        else:
-            sid = self._ai_session_of(row)
+        sid = self._ai_current_sid(row, prog)
         if not sid:
             return "no conversation yet: send one message first"
         old_tmux = getattr(row, "_live_tmux", None)   # what runs, not what argv says
@@ -15974,8 +16098,9 @@ if (data !== null) {{
         launch, path, old_cli, new_cli = row._respawn
         row._respawn = None
         prog = os.path.basename(new_cli.rstrip("/"))
-        old_title = f"{prog} · {self._ai_account_of(old_cli)}" \
-            if self._ai_account_of(old_cli) else prog
+        old_prog = os.path.basename(old_cli.rstrip("/"))   # another AI after a switch
+        old_title = f"{old_prog} · {self._ai_account_of(old_cli)}" \
+            if self._ai_account_of(old_cli) else old_prog
         if getattr(row, "title_text", None) == old_title:
             acct = self._ai_account_of(new_cli)
             self._set_tab_name(row, f"{prog} · {acct}" if acct else prog)
@@ -15983,7 +16108,8 @@ if (data !== null) {{
         row.subtitle.set_text(row.sub_text)
         row._agent_hook_tx = ""
         row._agent_hook_mtime = 0
-        row.term.feed(b"\r\n\x1b[2m[tabit] switching account\x1b[0m\r\n")
+        note, row._respawn_note = getattr(row, "_respawn_note", None) or "switching account", None
+        row.term.feed(b"\r\n\x1b[2m[tabit] " + note.encode() + b"\x1b[0m\r\n")
         self._set_agent_status(row, "unknown")
         self._spawn_term(row, launch, path if os.path.isdir(path) else GLib.get_home_dir())
         self._save_sessions_soon()

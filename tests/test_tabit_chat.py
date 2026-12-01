@@ -1713,6 +1713,23 @@ AGY_PERMISSION_SCREEN = [
 ]
 
 
+AGY_TRUST_SCREEN = [
+    "Accessing workspace:",
+    "",
+    "/home/user/project",
+    "",
+    "Do you trust the contents of this project?",
+    "",
+    "Antigravity CLI requires permission to read, edit, and execute files here.",
+    "",
+    "> Yes, I trust this folder",
+    "  No, exit",
+    "",
+    "  \u2191/\u2193 Navigate \u00b7 enter Confirm",
+    "                                        auto \u00b7 Gemini 4 Neon \u00b7 high",
+]
+
+
 class AgyMirrorTest(Base):
     """A chat that shows an Antigravity (agy) tab: its bubbles come from the
     conversation's transcript.jsonl."""
@@ -1839,6 +1856,22 @@ class AgyMirrorTest(Base):
         ev = next(iter(chat.view()["pending"]))
         chat.answer(ev["rid"], False)
         self.assertEqual(self.calls, [(None, "4", False)])     # its No
+
+    def test_its_trust_question_is_a_card_answered_with_the_arrows(self):
+        menu = tc.screen_prompt(AGY_TRUST_SCREEN, "agy")
+        self.assertEqual(menu["question"], "Do you trust the contents of this project?")
+        self.assertEqual(menu["options"], ["Yes, I trust this folder", "No, exit"])
+        self.assertEqual((menu["numbers"], menu["selected"]), ([None, None], 0))
+        self.assertIsNone(tc.screen_prompt(AGY_TRUST_SCREEN[:-2], "agy"))   # no hint line
+        box = ["\u2500\u2500\u2500\u2500", "> hello", "\u2500\u2500\u2500\u2500", "", "  \u2191/\u2193 Navigate"]
+        self.assertIsNone(tc.screen_prompt(box, "agy"))                     # one row only
+        chat = self.mirror()
+        self.status, self.screen = "blocked", AGY_TRUST_SCREEN
+        chat.mirror_poll()
+        ev = next(iter(chat.view()["pending"]))
+        q = ev["questions"][0]["question"]
+        self.assertTrue(chat.answer(ev["rid"], True, answers={q: "No, exit"}))
+        self.assertEqual(self.calls, [(None, "down", False), (None, "enter", False)])
 
 
 AGY_MODELS_OUT = """gemini-4-neon-high\tGemini 4 Neon (High)
@@ -2312,6 +2345,30 @@ class TabSyncTest(Base):
         body = next(o for o in self.ops if o[0] == "new")[2]
         self.assertEqual(body["group"], "")
 
+    def test_a_new_chat_can_name_a_new_group(self):
+        code, _ = tc.api(self.mgr, "POST", [], {
+            "kind": "tab", "cwd": self.dir, "group": "rgb123", "group_name": " Research ",
+        })
+        self.assertEqual(code, 200)
+        body = next(o for o in self.ops if o[0] == "new")[2]
+        self.assertEqual(body["group"], "rgb123")
+        self.assertEqual(body["group_name"], "Research")
+
+        code, _ = tc.api(self.mgr, "POST", [], {
+            "kind": "tab", "cwd": self.dir, "group": "rgb123", "group_name": "x" * 41,
+        })
+        self.assertEqual(code, 400)
+
+        code, _ = tc.api(self.mgr, "POST", [], {
+            "kind": "tab", "cwd": self.dir, "group": ["rgb123"],
+        })
+        self.assertEqual(code, 400)
+
+        code, _ = tc.api(self.mgr, "POST", [], {
+            "kind": "tab", "cwd": self.dir, "group": "rgb123", "group_name": 123,
+        })
+        self.assertEqual(code, 400)
+
     def test_a_tab_tabit_will_not_open_makes_no_chat(self):
         self.reply = (403, {"error": "managing tabs from the phone is off"})
         code, out = tc.api(self.mgr, "POST", [], {"kind": "tab", "cwd": self.dir})
@@ -2623,8 +2680,8 @@ class ScreenMenuTest(Base):
         q = ev["questions"][0]["question"]
         hook = self.mgr.tab_hook
 
-        def gone_after_one(tab, text=None, key=None, queue=False):
-            out = hook(tab, text, key, queue)
+        def gone_after_one(tab, text=None, key=None, queue=False, screen=False):
+            out = hook(tab, text, key, queue, screen)
             if key is not None:
                 self.status = "idle"                    # answered at the desk meanwhile
             return out
@@ -3988,3 +4045,175 @@ class PlannerApiTest(Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class HandoffTextTest(unittest.TestCase):
+    """What a chat hands to the AI that takes over its tab."""
+
+    def ev(self, seq, t, text, **kw):
+        return dict({"seq": seq, "t": t, "text": text}, **kw)
+
+    def test_the_last_messages_within_the_budget_and_the_first_one(self):
+        events = [self.ev(1, "user", "the goal: fix the build")]
+        events += [self.ev(i, "text" if i % 2 else "user", "m%d " % i + "x" * 2000) for i in range(2, 40)]
+        events.append(self.ev(40, "tool", "", name="Bash"))           # tool calls are left out
+        events.append(self.ev(41, "user", "and now? " + "y" * 3000))  # mine, last: kept whole
+        text = tc.handoff_text(events, "claude", "grok")
+        self.assertTrue(text.startswith(tc.HANDOFF_HEAD + " Claude → Grok."))
+        self.assertIn("## My first message\nthe goal: fix the build", text)
+        self.assertIn("and now? " + "y" * 3000, text)
+        self.assertIn("older ones left out", text)
+        self.assertNotIn("m2 ", text)
+        self.assertLess(len(text), tc.HANDOFF_CHARS + 3000)
+        self.assertLessEqual(len(text), 20000)                        # what tabit types at once
+        self.assertTrue(text.endswith("reply in one line that you are ready."))
+
+    def test_who_said_it_follows_the_switches(self):
+        events = [self.ev(1, "user", "hi"), self.ev(2, "text", "hello from claude"),
+                  self.ev(3, "notice", "Claude → Grok", switch=["claude", "grok"]),
+                  self.ev(4, "user", tc.HANDOFF_HEAD + " Claude → Grok. old handoff"),
+                  self.ev(5, "text", "hello from grok")]
+        text = tc.handoff_text(events, "grok", "agy")
+        self.assertIn("**Claude:** hello from claude", text)
+        self.assertIn("**Grok:** hello from grok", text)
+        self.assertIn("**Me:** hi", text)
+        self.assertNotIn("old handoff", text)
+
+    def test_back_to_an_earlier_ai_only_what_it_missed(self):
+        events = [self.ev(1, "user", "first"), self.ev(2, "text", "claude says"),
+                  self.ev(3, "user", "to grok"), self.ev(4, "text", "grok says")]
+        text = tc.handoff_text(events, "grok", "claude", since=2, resumed=True)
+        self.assertIn("You are back in this conversation", text)
+        self.assertNotIn("claude says", text)
+        self.assertNotIn("My first message", text)
+        self.assertIn("to grok", text)
+        self.assertIsNone(tc.handoff_text(events, "grok", "claude", since=4, resumed=True))
+        self.assertIsNone(tc.handoff_text([], "claude", "grok"))
+
+
+class SwitchAITest(Base):
+    """A chat whose tab runs another AI: the chat hands it the recent messages
+    and goes on showing it."""
+
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(setattr, tc, "MIRROR_EVERY", tc.MIRROR_EVERY)
+        tc.MIRROR_EVERY = 3600
+        fx = os.path.join(os.path.dirname(__file__), "fixtures", "chat")
+        self.paths = {"claude": os.path.join(self.dir, "c.jsonl"), "agy": os.path.join(self.dir, "a.jsonl")}
+        shutil.copy(os.path.join(fx, "tab_transcript.jsonl"), self.paths["claude"])
+        shutil.copy(os.path.join(fx, "agy_transcript.jsonl"), self.paths["agy"])
+        self.cli, self.status, self.calls, self.ops, self.resumed = "claude", "idle", [], [], False
+
+        self.screen = []
+
+        def hook(tab, text=None, key=None, queue=False, screen=False):
+            if text is None and key is None:
+                return {"title": "MOT", "status": self.status, "cli": self.cli,
+                        "transcript": self.paths[self.cli], "screen": self.screen}
+            self.calls.append((text, key, queue))
+            return 200, {"ok": True}
+
+        def ops(op, target=None, body=None):
+            self.ops.append((op, target, body))
+            if op == "switch":
+                self.cli = body["cli"]
+                return 200, {"ok": True, "resumed": self.resumed}
+            return 404, {"error": "no"}
+        self.mgr.tab_hook, self.mgr.tab_ops = hook, ops
+
+    def mirror(self):
+        code, out = self.mgr.create({"tab": {"id": "t1", "title": "x"}})
+        self.assertEqual(code, 200, out)
+        chat = self.mgr.get(out["chat"]["id"])
+        chat.mirror_poll()
+        return chat
+
+    def switch(self, chat, cli):
+        return tc.api(self.mgr, "POST", [chat.id, "switch"], {"cli": cli})
+
+    def test_the_new_ai_gets_the_handoff_once_it_is_up(self):
+        chat = self.mirror()
+        self.assertEqual(self.switch(chat, "agy"), (200, {"ok": True}))
+        self.assertEqual(self.ops, [("switch", "t1", {"cli": "agy"})])
+        self.assertEqual(chat.meta["tab"]["cli"], "agy")
+        note = [e for e in chat.events if e["t"] == "notice" and e.get("switch")]
+        self.assertEqual(note[-1]["switch"], ["claude", "agy"])
+        [(_key, text)] = chat.held
+        self.assertTrue(text.startswith(tc.HANDOFF_HEAD + " Claude → Antigravity."))
+        self.assertIn("fix the bug", text)
+        self.assertEqual([q.get("held") for q in chat.queued()], [True])   # shown waiting, for any AI
+        for status in ("unknown", "blocked"):     # not up yet; a trust question: it waits
+            self.status = status
+            chat.mirror_poll()
+            self.assertEqual(self.calls, [])
+        self.status = "ready"
+        update = ["  Update available", "\u203a 1. Update now", "  2. Skip",
+                  "  3. Skip until next version", "", "  enter continue \u00b7 esc skip"]
+        self.assertEqual(tc.screen_prompt(update, "codex")["question"],
+                         "Update available")              # Codex's update menu at start
+        self.screen = AGY_TRUST_SCREEN
+        chat.mirror_poll()
+        self.assertEqual(self.calls, [])          # a menu on its screen: Enter would pick in it
+        self.screen = []
+        chat.mirror_poll()
+        self.assertEqual(self.calls, [(text, None, True)])
+        # the new AI's conversation shows, with no "new conversation" notice
+        self.assertIn(("text", "Looking now."), [(e["t"], e.get("text")) for e in chat.events])
+        self.assertFalse([e for e in chat.events if e.get("text") == "The tab started a new conversation."])
+
+    def test_a_menu_the_tab_does_not_report_is_a_card_while_the_handoff_waits(self):
+        chat = self.mirror()
+        self.switch(chat, "agy")
+        self.status, self.screen = "ready", AGY_PERMISSION_SCREEN   # agy says ready, a menu shows
+        chat.mirror_poll()
+        self.assertEqual(self.calls, [])
+        [ev] = chat.view()["pending"]
+        self.assertEqual(ev["questions"][0]["question"], "Run this command?")
+        self.assertTrue(chat.answer(ev["rid"], False))            # Skip: its No
+        self.assertEqual(self.calls, [(None, "4", False)])
+        self.calls.clear()
+        self.screen = []                                           # the menu closed
+        chat.mirror_poll()
+        self.assertEqual(chat.view()["pending"], [])
+        self.assertEqual(len(self.calls), 1)                       # the handoff went in
+        self.assertTrue(self.calls[0][0].startswith(tc.HANDOFF_HEAD))
+
+    def test_back_to_the_first_ai_shows_only_what_is_new(self):
+        chat = self.mirror()
+        self.switch(chat, "agy")
+        self.status = "ready"
+        chat.mirror_poll()
+        before = [e.get("text") for e in chat.events if e["t"] == "user"].count("fix the bug")
+        self.resumed = True
+        code, _ = self.switch(chat, "claude")
+        self.assertEqual(code, 200)
+        [(_key, text)] = chat.held
+        self.assertIn("You are back in this conversation", text)
+        self.assertIn("Looking now.", text)          # what Antigravity said
+        self.assertNotIn("fix the bug\n", text.split("## The last messages")[0])
+        chat.mirror_poll()                 # back on its file, nothing new in it yet
+        chat.mirror_poll()
+        with open(self.paths["claude"], "a") as f:
+            f.write(json.dumps({"type": "user", "isSidechain": False,
+                                "message": {"role": "user", "content": "welcome back"}}) + "\n")
+        chat.mirror_poll()
+        users = [e.get("text") for e in chat.events if e["t"] == "user"]
+        self.assertEqual(users.count("fix the bug"), before)     # the old lines are not shown twice
+        self.assertEqual(users[-1], "welcome back")
+
+    def test_a_switch_made_in_tabit_is_followed(self):
+        chat = self.mirror()
+        self.cli = "agy"
+        chat.mirror_poll()
+        self.assertEqual(chat.meta["tab"]["cli"], "agy")
+
+    def test_when_it_will_not(self):
+        chat = self.mirror()
+        self.assertEqual(self.switch(chat, "claude")[0], 400)
+        self.assertEqual(self.switch(chat, "vim")[0], 400)
+        chat.held.append(("k", "waiting line"))
+        self.assertEqual(self.switch(chat, "agy")[0], 409)
+        self.assertEqual(self.ops, [])
+        plain = self.new()
+        self.assertEqual(self.switch(plain, "agy")[0], 400)

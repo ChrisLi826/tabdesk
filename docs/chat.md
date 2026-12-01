@@ -246,7 +246,9 @@ same as a menu in a Claude tab: a tap presses that option's number in the tab.
 - **One name, one group.** The chat has the tab's name and shows the tab's
   group under it, with the group's colour. Rename the chat and the tab is
   renamed. Rename or regroup the tab and the chat follows within 10 seconds.
-- **New chat** opens an AI tab in the group you pick, in the folder you
+- **New chat** opens an AI tab in the group you pick (or a new group
+  via **＋ New group…**, naming it and picking a free colour from the
+  13 classic and 64 RGB group colours), in the folder you
   pick. With no group picked, the tab is in no group. When Codex, Grok or
   Antigravity is installed, the form asks which AI. It remembers the
   last pick. With more than one login for Claude or Codex, it also asks which
@@ -290,6 +292,21 @@ same as a menu in a Claude tab: a tap presses that option's number in the tab.
   (`gemini-4-neon-high`), so the chat lists each model once with the efforts
   it takes, and restarts the tab with `--conversation <id> --model
   gemini-4-neon --effort high`.
+- **Switch AI.** A chat's settings have an **AI** row with the AIs on this
+  computer. **Switch** stops the tab's AI and starts the one you pick in
+  the same tab and folder, with its default model and login. The chat
+  shows a line such as "Claude → Grok", and as soon as the new AI is up
+  (after a trust question you answer), the chat types the recent messages
+  into it: your first message, then as many of the last ones as fit in
+  about 12,000 characters (each cut to 1,500; your last one to 4,000), in
+  the order they were said, no tool calls. The page shows that as one
+  folded line. It waits in the chat, not on disk: a restart of tabit
+  before the new AI is up drops it. Switch back, and the
+  earlier AI goes on with its own conversation (tabit keeps each AI's
+  conversation id with the tab), and gets only what was said while it was
+  away. The chat shows no line twice. The AIs do not share their memory:
+  the new one knows only what it is handed. Not while the AI works, asks
+  something or still runs agents; an AI that ended can be switched.
 - A **Grok** tab has a chat too, read from its session's `updates.jsonl`:
   what you typed, what Grok said, and its tools with their results. Its
   thinking, its own notes and its sub-agents' work are left out. Its login,
@@ -319,7 +336,10 @@ same as a menu in a Claude tab: a tap presses that option's number in the tab.
   in the tab. Before every key it reads the menu again, and stops if it has
   gone. **Skip** picks a numbered No, or presses Esc when a numbered menu has
   no No; on a menu without numbers (the trust question) it presses nothing and
-  leaves the menu to the tab.
+  leaves the menu to the tab. A menu the AI does not report as a question
+  (Codex's "Update available" menu at start) shows as a card too while
+  lines wait in the chat, such as a handoff after **Switch AI**: they go in
+  only once the menu is gone, so their Enter never picks in it.
 - **Questions from the tab.** When the tab's Claude asks you to pick from a
   list, the chat shows the question as a card. Tap an option for each
   question and tap **Answer**; tabit presses the keys in the tab. **Skip**

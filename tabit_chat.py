@@ -40,7 +40,7 @@ USAGE_ASK = 180          # seconds between asking Anthropic for one Claude login
 GROK_ASK = 600           # ... and Grok for its: a grok without a screen starts each time
 
 MAX_RUNNING = 6              # claude processes alive at once
-TAB_TEXT = 8000              # the most tabit types into a tab at once
+TAB_TEXT = 8000              # the most a chat passes on to another tab at once
 SYNC_EVERY = 10              # seconds between looks at the list of tabs
 MOVE_TRIES = 3               # tries to move one chat into a tab before it is left alone
 GONE_AFTER = 6               # looks without its tab before an automatic mirror goes
@@ -69,7 +69,71 @@ MIRROR_STEP = 4 << 20        # one look reads at most this much
 UNQUEUE_WAIT = 2.0           # seconds for Up to bring the held lines back
 ANSWER_STEP = 0.7            # seconds between the keys of one answer: the tab redraws
 ASK_WAIT = 540               # seconds the user has to answer a question from a tool
+AI_LABELS = {"claude": "Claude", "codex": "Codex", "grok": "Grok", "agy": "Antigravity"}
+HANDOFF_HEAD = "[tabit handoff]"    # how a handoff begins: the page folds it
+HANDOFF_CHARS = 12000        # a handoff's recent messages, in characters, newest first
+HANDOFF_EACH = 1500          # ... each one cut to this, but the last of mine
+HANDOFF_LAST = 4000          # ... which keeps this much
 
+
+
+def _middle_cut(text, n):
+    """text, its middle taken out when longer than n."""
+    if len(text) <= n:
+        return text
+    return text[:n * 2 // 3].rstrip() + "\n… (cut) …\n" + text[-(n // 4):].lstrip()
+
+
+def handoff_text(events, frm, to, since=0, resumed=False):
+    """What a chat types into the AI that takes over its tab from AI `frm`:
+    the messages (no tool calls) since event `since`, newest first within
+    HANDOFF_CHARS, and the first one of mine when it is not among them.
+    resumed: the new AI goes on with its own conversation, so only what was
+    said while it was away. None when there is nothing to hand over."""
+    def switch(e):
+        sw = e.get("switch") if e.get("t") == "notice" else None
+        return sw if isinstance(sw, list) and len(sw) == 2 else None
+    first_switch = next((sw for sw in map(switch, events) if sw), None)
+    ai_now = first_switch[0] if first_switch else frm      # who answered before any switch
+    rows = []                          # (seq, who, kind, text)
+    for e in events:
+        if switch(e):
+            ai_now = switch(e)[1]
+            continue
+        text = (e.get("text") or "").strip() if e.get("t") in ("user", "text") else ""
+        if text and not text.startswith(HANDOFF_HEAD):
+            rows.append((e.get("seq", 0), "Me" if e["t"] == "user" else AI_LABELS.get(ai_now, "AI"),
+                         e["t"], text))
+    recent = [r for r in rows if r[0] > since]
+    if not recent:
+        return None
+    last_mine = next((r for r in reversed(recent) if r[2] == "user"), None)
+    picked, used = [], 0
+    for r in reversed(recent):
+        body = _middle_cut(r[3], HANDOFF_LAST if r is last_mine else HANDOFF_EACH)
+        if picked and used + len(body) > HANDOFF_CHARS:
+            break
+        picked.append((r[0], r[1], body))
+        used += len(body)
+    picked.reverse()
+    first = next((r for r in rows if r[2] == "user"), None)
+    left_out = len(recent) - len(picked)
+    old, new = AI_LABELS.get(frm, frm), AI_LABELS.get(to, to)
+    if resumed:
+        head = (f"{HANDOFF_HEAD} {old} → {new}. You are back in this conversation. "
+                "While you were away I talked with other AIs; here is what was said since "
+                "(tool calls left out).")
+    else:
+        head = (f"{HANDOFF_HEAD} {old} → {new}. You take over this conversation from "
+                f"{old}, in the same folder. Here is what was said (tool calls left out).")
+    parts = [head]
+    if not resumed and first and first[0] < picked[0][0]:
+        parts.append("## My first message\n" + _middle_cut(first[3], HANDOFF_EACH))
+    parts.append("## The last messages" + (f" ({left_out} older ones left out)" if left_out else ""))
+    parts += [f"**{who}:** {body}" for _seq, who, body in picked]
+    parts.append("If my last message has no answer yet, answer it now. "
+                 "Otherwise reply in one line that you are ready.")
+    return "\n\n".join(parts)
 
 
 # --- raw claude events -> chat events (pure) --------------------------------
@@ -1047,7 +1111,8 @@ def _menu_card(rows, top, picks, numbers, chosen):
     detail = textwrap.dedent("\n".join(above))[:6000]
     if i < 0 and len(rows) >= SCREEN_ROWS:       # it starts above what tabit gave
         detail = "… (the top is cut: open the tab to see all of it)\n" + detail
-    asks = [a.strip() for a in above if re.match(r"\s*(Do you want|Would you like)", a)]
+    asks = [a.strip() for a in above
+            if re.match(r"\s*(Do you want|Would you like|Do you trust|\W*Update available)", a)]
     question = (asks[-1] if asks else above[-1].strip() if above else "The tab asks you to choose")[:200]
     key = hashlib.md5((detail + "|".join(picks)).encode()).hexdigest()[:10]
     return {"id": "scr-" + key, "question": question, "detail": detail, "options": picks,
@@ -1058,12 +1123,13 @@ def _agy_menu(rows):
     """Antigravity's permission menu (agy 1.5): numbered rows, the chosen one
     marked with >, the others indented two spaces. A row too long for the
     screen goes on at the left edge; the menu ends at its "↑/↓ Navigate"
-    line. Its box, where one types, is marked with > too, but has no number."""
+    line. Its box, where one types, is marked with > too, but has no number.
+    The trust question has no numbers: see _agy_plain_menu."""
     opt = re.compile(r"^\s*(>\s+)?(\d+)\.\s+\S")
     sel = next((i for i in range(len(rows) - 1, -1, -1)
                 if re.match(r"^\s*>\s+\d+\.\s+\S", rows[i])), None)
     if sel is None:
-        return None
+        return _agy_plain_menu(rows)
     top = sel
     while top > 0 and not re.match(r"^\s*(>\s+)?1\.\s", rows[top]):
         top -= 1
@@ -1089,6 +1155,33 @@ def _agy_menu(rows):
     if len(picks) < 2:
         return None
     return _menu_card(rows, top, [p[:200] for p in picks], numbers, chosen)
+
+
+def _agy_plain_menu(rows):
+    """Antigravity's menu without numbers (the trust question): the chosen row
+    marked with >, the others indented two more spaces, then a blank line or
+    two and the "↑/↓ Navigate" line. Picked with the arrows and Enter."""
+    hint = next((i for i in range(len(rows) - 1, -1, -1) if "↑/↓" in rows[i]), None)
+    if hint is None:
+        return None
+    bot = hint - 1
+    while bot >= 0 and hint - bot <= 3 and not rows[bot].strip():
+        bot -= 1
+    if bot < 0 or not rows[bot].strip():
+        return None
+    top = bot
+    while top > 0 and rows[top - 1].strip():
+        top -= 1
+    block = rows[top:bot + 1]
+    marked = [i for i, r in enumerate(block) if re.match(r"^\s*>\s+\S", r)]
+    if len(block) < 2 or len(marked) != 1:
+        return None
+    sel = block[marked[0]]
+    other = re.compile(r"^ {%d}\S" % (len(sel) - len(sel.lstrip()) + 2))
+    if not all(i in marked or other.match(r) for i, r in enumerate(block)):
+        return None
+    picks = [re.sub(r"^\s*>?\s*", "", r).rstrip()[:200] for r in block]
+    return _menu_card(rows, top, picks, [None] * len(picks), marked[0])
 
 
 _SGR = re.compile(r"(\x1b\[[0-9;]*m)")
@@ -1389,6 +1482,7 @@ class Chat(_Log):
         self._esc_at = 0             # when Stop last pressed Esc in the tab
         self._tab_answered = set()   # tool ids of the tab's questions answered from here
         self._model_looked = False   # the tab's model was looked for in its transcript
+        self._switch_at = 0          # when another AI was switched in: its first lines are new
         self._calm = 0               # looks in a row the tab was not working: see mirror_poll
         self.inflight = 0            # messages sent that have no "done" yet
         self.owners = collections.deque()   # who sent each of those: a group's id, or None
@@ -1724,6 +1818,43 @@ class Chat(_Log):
             self.meta["titled"] = True
         self._save_meta()
 
+    def switch_ai(self, cli):
+        """Run AI `cli` in this chat's tab instead: tabit stops the old one and
+        starts the new one in the same folder; the chat hands it the recent
+        messages (handoff_text) as soon as it is up, and goes on showing it."""
+        if not self.mirrored or not self.mgr.tab_ops:
+            return 400, {"error": "only the chat of an AI tab can switch its AI"}
+        if cli not in MIRROR_CLIS:
+            return 400, {"error": "the AI is one of: " + ", ".join(MIRROR_CLIS)}
+        old = self.meta["tab"].get("cli") or "claude"
+        if cli == old:
+            return 400, {"error": "it is %s already" % AI_LABELS[cli]}
+        if self.held:
+            return 409, {"error": "lines still wait to go in: take them back first"}
+        code, out = self.mgr.tab_ops("switch", self.meta["tab"]["id"], {"cli": cli})
+        if code != 200:
+            return code, out
+        left = dict(self.meta.get("left") or {})
+        with self.cond:
+            events = list(self.events)
+            left[old] = self.seq            # what the old one has seen, for a switch back
+        text = handoff_text(events, old, cli, left.get(cli, 0) if out.get("resumed") else 0,
+                            bool(out.get("resumed")))
+        self.meta["tab"] = {k: v for k, v in dict(self.meta["tab"], cli=cli).items()
+                            if k not in ("model", "effort", "account")}
+        self.meta["left"] = left
+        self._model_looked = False
+        self._switch_at = time.time()
+        self._save_meta()
+        self.emit({"t": "notice", "text": "%s → %s" % (AI_LABELS[old], AI_LABELS[cli]),
+                   "switch": [old, cli]})
+        self._waking = time.time()          # its lines wait until it is up
+        if text:
+            with self.cond:
+                self.held.append(("held-%x" % int(time.time() * 1000), text))
+        self.push()
+        return 200, {"ok": True}
+
     def mirror_poll(self):
         """One look at the tab: its state, and what its transcript gained."""
         info = self.mgr.tab_hook(self.meta["tab"]["id"]) if self.mgr.tab_hook else {"error": "x"}
@@ -1731,6 +1862,14 @@ class Chat(_Log):
             self._calm = 0
             self._set_tab_state("idle")
             return
+        if info.get("cli") in MIRROR_CLIS and info["cli"] != (self.meta["tab"].get("cli") or "claude"):
+            # another AI runs in the tab now (switched in tabit): the chat follows
+            self.meta["tab"] = {k: v for k, v in dict(self.meta["tab"], cli=info["cli"]).items()
+                                if k not in ("model", "effort", "account")}
+            self._model_looked = False
+            self._switch_at = time.time()
+            self._save_meta()
+            self.push()
         # every status but idle shows: done with a new reply, agents still
         # running after the reply, the tab gone
         self._set_tab_state({"working": "working", "blocked": "waiting", "ready": "ready",
@@ -1783,7 +1922,10 @@ class Chat(_Log):
         Claude's own (AskUserQuestion, from the transcript) or a menu on the
         tab's screen (a trust or permission question)."""
         path = info.get("transcript")
-        if self.tab_state != "waiting":              # a menu has no id of its own: the same one may come again
+        # lines wait in the chat and the tab says it is ready: a menu on its
+        # screen may be why (Codex's update menu at start), and it shows too
+        menu_wait = bool(self.held) and self.tab_state in ("ready", "idle")
+        if self.tab_state != "waiting" and not menu_wait:   # a menu has no id of its own: the same one may come again
             self._tab_answered = {i for i in self._tab_answered if not i.startswith("scr-")}
         asked = {rid: p for rid, p in self.pending.items() if p.get("tab")}
         claude = (self.meta["tab"].get("cli") or "claude") == "claude"
@@ -1792,8 +1934,10 @@ class Chat(_Log):
         card = None
         if q:
             card = {"rid": "tab-" + q["id"], "id": q["id"], "questions": q["questions"]}
-        elif self.tab_state == "waiting" and not raw_q:
-            sp = screen_prompt(info.get("screen"), self.meta["tab"].get("cli") or "claude")
+        elif (self.tab_state == "waiting" or menu_wait) and not raw_q:
+            screen = info.get("screen") if self.tab_state == "waiting" else \
+                self.mgr.tab_hook(self.meta["tab"]["id"], screen=True).get("screen")
+            sp = screen_prompt(screen, self.meta["tab"].get("cli") or "claude")
             if sp and sp["id"] not in self._tab_answered:
                 card = {"rid": sp["id"], "id": sp["id"], "screen": sp, "questions": [
                     {"question": sp["question"], "header": "", "multiSelect": False,
@@ -1821,15 +1965,18 @@ class Chat(_Log):
         tab, cli = self.meta["tab"]["id"], self.meta["tab"].get("cli") or "claude"
         # The desk may have answered it since the last look: then a number
         # would land in the next prompt, and Esc would stop Claude.
-        info = self.mgr.tab_hook(tab)
+        # a menu shows while the tab asks (blocked), or while it says it is
+        # ready but lines wait (_sync_question)
+        menu_up = ("blocked", "ready", "idle")
+        info = self.mgr.tab_hook(tab, screen=True) if held.get("screen") else self.mgr.tab_hook(tab)
         if held.get("screen"):
-            now = screen_prompt(info.get("screen"), cli) if info.get("status") == "blocked" else None
+            now = screen_prompt(info.get("screen"), cli) if info.get("status") in menu_up else None
             if not now or now["id"] != held["ev"]["id"]:
                 raise _Gone("that question is no longer open in the tab")
 
             def still_there():       # between two keys too: the desk may answer meanwhile
-                info = self.mgr.tab_hook(tab)
-                again = screen_prompt(info.get("screen"), cli) if info.get("status") == "blocked" else None
+                info = self.mgr.tab_hook(tab, screen=True)
+                again = screen_prompt(info.get("screen"), cli) if info.get("status") in menu_up else None
                 if not again or again["id"] != held["ev"]["id"]:
                     raise _Gone("that question is no longer open in the tab")
             return self._press(tab, self._screen_keys(now, held, allow, answers), still_there)
@@ -1914,6 +2061,19 @@ class Chat(_Log):
             size = os.path.getsize(path)
         except OSError:
             return
+        if have.get("path") and os.path.realpath(have["path"]) != os.path.realpath(path):
+            # another conversation: where this chat left the old one is kept,
+            # and one it has read before (an AI switched back to) goes on
+            # from there, not shown again
+            seen = dict(self.meta.get("seen") or {})
+            seen[os.path.realpath(have["path"])] = have.get("offset", 0)
+            back = seen.get(os.path.realpath(path))
+            if back is not None and size >= back:
+                # kept now: a look with nothing new yet returns before the end
+                seen.pop(os.path.realpath(path))
+                have = self.meta["mirror"] = {"path": path, "offset": back, "queue": []}
+            self.meta["seen"] = dict(list(seen.items())[-8:])
+            self._save_meta()
         fresh = (not have.get("path") or os.path.realpath(have["path"]) != os.path.realpath(path)
                  or size < have.get("offset", 0))
         start = max(0, size - MIRROR_TAIL) if fresh else have["offset"]
@@ -1948,11 +2108,13 @@ class Chat(_Log):
             self.meta["tab"] = dict(self.meta["tab"], model=model)
             self.push()
         if fresh:
-            if have.get("path"):
+            switched = time.time() - self._switch_at < WAKE_WAIT * 2    # another AI: the chat said so
+            if have.get("path") and not switched:
                 self.emit({"t": "notice", "text": "The tab started a new conversation."})
             events = events[-MIRROR_FIRST:]
             for ev in events:
-                ev["replay"] = True  # the past: a group does not pass it on
+                if not (switched and ev.get("ts", 0) >= self._switch_at):
+                    ev["replay"] = True  # the past: a group does not pass it on
         self.meta["mirror"] = {"path": path, "offset": start + end + 1, "queue": queue}
         self._save_meta()            # first: a stop between the two must not pass a line on twice
         if queue != (have.get("queue") or []):
@@ -2030,6 +2192,9 @@ class Chat(_Log):
             return
         if self._screen_open():
             return
+        cli = self.meta["tab"].get("cli") or "claude"
+        if screen_prompt(self.mgr.tab_hook(self.meta["tab"]["id"], screen=True).get("screen"), cli):
+            return          # a menu on its screen (Codex's update menu at start): Enter would pick in it
         with self.cond:
             held, self.held = self.held, []
         for n, (_key, text) in enumerate(held):
@@ -2044,13 +2209,14 @@ class Chat(_Log):
         """The user's lines the tab's Claude holds while it works: shown as
         waiting, and each can be taken back. Not its own notes, nor lines
         another tab passed on."""
-        if not self.mirrored or (self.meta["tab"].get("cli") or "claude") != "claude":
+        if not self.mirrored:
             return []
         out = []
-        for text in (self.meta.get("mirror") or {}).get("queue") or []:
+        claude = (self.meta["tab"].get("cli") or "claude") == "claude"
+        for text in ((self.meta.get("mirror") or {}).get("queue") or []) if claude else []:
             if text.strip() and not text.lstrip().startswith(NOT_TYPED + ("[from @",)):
                 out.append(dict(_typed_event(text), key=_queue_key(text)))
-        for key, text in list(self.held):
+        for key, text in list(self.held):       # the chat's own: any AI (a handoff, a woken tab)
             out.append(dict(_typed_event(text), key=key, held=True))
         return out
 
@@ -2080,7 +2246,7 @@ class Chat(_Log):
         """Take back one line the tab's Claude still holds, as a person would:
         Up brings every held line back into its box, the box is emptied, the
         others are typed again. -> (code, body); body has the line's text."""
-        if not self.mirrored or (self.meta["tab"].get("cli") or "claude") != "claude":
+        if not self.mirrored:
             return 400, {"error": "only a Claude tab's chat holds lines"}
         with self.cond:
             mine = next((h for h in self.held if h[0] == key), None)
@@ -2089,6 +2255,8 @@ class Chat(_Log):
         if mine:
             self.push()
             return 200, {"ok": True, "text": _typed_event(mine[1])["text"]}
+        if (self.meta["tab"].get("cli") or "claude") != "claude":
+            return 400, {"error": "only a Claude tab's chat holds lines"}
         tab = self.meta["tab"]["id"]
         info = self.mgr.tab_hook(tab, screen=True)
         path = info.get("transcript")
@@ -3513,7 +3681,16 @@ class ChatManager:
         cli = body.get("cli") or "claude"
         if cli not in MIRROR_CLIS:
             return 400, {"error": "the AI is one of: " + ", ".join(MIRROR_CLIS)}
-        want = {"kind": "ai", "cli": cli, "cwd": cwd, "group": body.get("group") or ""}
+        group = body.get("group")
+        if group is not None and not isinstance(group, str):
+            return 400, {"error": "unknown group colour"}
+        want = {"kind": "ai", "cli": cli, "cwd": cwd, "group": group or ""}
+        if "group_name" in body and body["group_name"] is not None:
+            gname = body["group_name"]
+            if not isinstance(gname, str) or len(gname.strip()) > 40:
+                return 400, {"error": "group name up to 40 characters"}
+            if gname.strip():
+                want["group_name"] = gname.strip()
         resume = body.get("resume")
         if resume is not None:
             if not (isinstance(resume, str) and re.fullmatch(r"[0-9a-f-]{36}", resume)):
@@ -4327,6 +4504,8 @@ def api(mgr, method, parts, body):
         return 200, {"ok": True}
     if op == "stop":
         return 200, {"ok": chat.interrupt()}
+    if op == "switch":
+        return chat.switch_ai(_text(body, "cli"))
     if op == "unqueue":
         return chat.unqueue(_text(body, "key"))
     if op == "answer":

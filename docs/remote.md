@@ -48,8 +48,10 @@ first. It asks once before it does anything, then:
 5. opens the page that turns on Serve for your tailnet.
 
 Steps that need root ask for your password, and each runs at most once.
-Saying No turns Remote off again. Tailscale serves a unix socket only for a
-user who may also use sudo.
+Saying No turns Remote off again. Tailscale 1.106 and later pass the page
+on to tabit only when root sets it up, so the first time tabit asks for
+your password once (sudo). Tailscale keeps that setup: a restart or a
+reboot does not ask again. Turning Remote off and on may ask once more.
 
 The same page shows how Tailscale is doing on this computer: on (with its
 name and address), off, not connected, not logged in, or the service not

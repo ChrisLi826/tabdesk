@@ -14400,19 +14400,46 @@ if (data !== null) {{
                     # also just after tailscaled starts: a retry in a minute
                     raise RuntimeError("Tailscale is not logged in here")
                 handler.owner = owner
-                # one mapping for the whole site: https://<host>.ts.net/ -> socket
-                r = subprocess.run(
-                    ["tailscale", "serve", "--bg", "unix:" + REMOTE_SOCK],
-                    stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                    timeout=20)
-                out = (r.stdout + r.stderr).strip()
-                url = next((w for w in out.split()
-                            if w.startswith("https://")), "")
-                ok = r.returncode == 0 and url
+                # set up already (by sudo once, see below): nothing to send,
+                # and a newer Tailscale would refuse the same setup from us
+                try:
+                    url = self._serve_url_of(json.loads(subprocess.run(
+                        ["tailscale", "serve", "status", "--json"],
+                        stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                        timeout=10).stdout or "{}"))
+                except ValueError:
+                    url = ""
+                ok, out = bool(url), ""
+                argv = ["tailscale", "serve", "--bg", "unix:" + REMOTE_SOCK]
+                if not ok:
+                    # one mapping for the whole site: https://<host>.ts.net/ -> socket
+                    r = subprocess.run(argv, stdin=subprocess.DEVNULL,
+                                       capture_output=True, text=True, timeout=20)
+                    out = (r.stdout + r.stderr).strip()
+                    url = next((w for w in out.split()
+                                if w.startswith("https://")), "")
+                    ok = r.returncode == 0 and url
+                done = self.__dict__.setdefault("_remote_steps_done", set())
+                if not ok and re.search(r"must be root", out, re.I) and "serve" not in done:
+                    # Tailscale 1.106+ serves a unix socket only for root:
+                    # once with the password, then tailscaled keeps it
+                    done.add("serve")
+                    GLib.idle_add(self._remote_show, "connecting",
+                                  "asking for your password")
+                    try:
+                        out = self._sudo(argv, 180, prompt=(
+                            "Tailscale needs your password once, to pass "
+                            "tabit Remote on to tabit:")).strip()
+                    except RuntimeError as e:
+                        GLib.idle_add(self._remote_fail, srv,
+                                      f"needs your password once ({e}): turn "
+                                      "Remote off and on to try again", False)
+                        return
+                    url = next((w for w in out.split()
+                                if w.startswith("https://")), "")
+                    ok = bool(url)
                 if not ok and re.search(r"denied|must be root|operator", out, re.I):
-                    # tailscaled serves a unix socket only for root, or an
-                    # operator who may also `sudo tailscale`: a minute
-                    # changes nothing, so say it once
+                    # a minute changes nothing, so say it once
                     GLib.idle_add(self._remote_fail, srv,
                                   out.splitlines()[-1] if out else "tailscale serve was refused",
                                   False)
@@ -14461,13 +14488,27 @@ if (data !== null) {{
         done.wait()
         return box[0]
 
-    def _sudo(self, argv, timeout):
-        """sudo -A with tabit's password window; output text, or raise."""
+    @staticmethod
+    def _serve_url_of(st):
+        """https://<host>/ when `tailscale serve status --json` already sends
+        this host's https:443 "/" to tabit's socket, else ""."""
+        if not isinstance(st, dict):
+            return ""
+        for hostport, web in (st.get("Web") or {}).items():
+            root = ((web or {}).get("Handlers") or {}).get("/") or {}
+            if hostport.endswith(":443") and root.get("Proxy") == "unix:" + REMOTE_SOCK:
+                return "https://" + hostport.removesuffix(":443") + "/"
+        return ""
+
+    def _sudo(self, argv, timeout, prompt=None):
+        """sudo -A with tabit's password window (prompt: its text, no "%");
+        output text, or raise."""
         env = os.environ.copy()
         askpass = self._sudo_askpass_path()
         if askpass:
             env["SUDO_ASKPASS"] = askpass
-        r = subprocess.run(["sudo", "-A", *argv], stdin=subprocess.DEVNULL,
+        ask = ["-p", prompt] if prompt else []
+        r = subprocess.run(["sudo", "-A", *ask, *argv], stdin=subprocess.DEVNULL,
                            capture_output=True, text=True, timeout=timeout, env=env)
         if r.returncode != 0:
             raise RuntimeError(((r.stderr or r.stdout).strip().splitlines() or

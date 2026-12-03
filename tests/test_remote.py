@@ -1138,6 +1138,116 @@ class TestRemoteRecovers(unittest.TestCase):
         self.assertEqual(waits, [10, 10, 10, 60, 60])
 
 
+class TestServeNeedsRoot(unittest.TestCase):
+    """Tailscale 1.106+ serves a unix socket only for root: tabit runs
+    `tailscale serve` with the password once, and later finds it set."""
+
+    SOCK = "/run/user/1000/tabit-remote.sock"
+    MAPPED = {"TCP": {"443": {"HTTPS": True}},
+              "Web": {"box.tail-ex.ts.net:443": {"Handlers": {"/": {"Proxy": "unix:" + SOCK}}}}}
+    OWNER = {"Self": {"UserID": 7}, "User": {"7": {"LoginName": "ann@example.com"}}}
+    REFUSED = "sending serve config: 401 Unauthorized: must be root to serve a path or Unix socket"
+    SERVED = "Available within your tailnet:\n\nhttps://box.tail-ex.ts.net/\n|-- proxy unix:" + SOCK
+
+    def test_serve_url_of(self):
+        f = tabit.Tabit._serve_url_of
+        with unittest.mock.patch.object(tabit, "REMOTE_SOCK", self.SOCK):
+            self.assertEqual(f(self.MAPPED), "https://box.tail-ex.ts.net/")
+            other = {"Web": {"box.tail-ex.ts.net:8443": {"Handlers": {"/": {"Proxy": "unix:" + self.SOCK}}},
+                             "box.tail-ex.ts.net:443": {"Handlers": {"/": {"Proxy": "unix:/x.sock"}}}}}
+            for no in (other, {}, None, [], {"Web": None}, {"Web": {"h:443": None}},
+                       {"Web": {"h:443": {"Handlers": {"/api": {"Proxy": "unix:" + self.SOCK}}}}}):
+                self.assertEqual(f(no), "", no)
+
+    def start(self, serve_status, serve_out, sudo=None, done=None):
+        """Run _remote_start's publish job; (commands run, the mock app)."""
+        app = unittest.mock.Mock(_remote_srv=None)
+        if done is not None:
+            app._remote_steps_done = done
+        app._remote_ts = lambda job: job()
+        app._tailscale_prepare.return_value = None
+        app._tailscale_owner = tabit.Tabit._tailscale_owner
+        app._serve_url_of = tabit.Tabit._serve_url_of
+        app._sudo = unittest.mock.Mock(side_effect=sudo or AssertionError("no sudo"))
+        calls = []
+
+        def run(argv, **_kw):
+            calls.append(argv)
+            if argv[:3] == ["tailscale", "status", "--json"]:
+                return unittest.mock.Mock(returncode=0, stdout=json.dumps(self.OWNER), stderr="")
+            if argv[:3] == ["tailscale", "serve", "status"]:
+                return unittest.mock.Mock(returncode=0, stdout=json.dumps(serve_status), stderr="")
+            code, out = serve_out
+            return unittest.mock.Mock(returncode=code, stdout="", stderr=out)
+        with unittest.mock.patch.object(tabit, "REMOTE_SOCK", self.SOCK), \
+             unittest.mock.patch.object(tabit, "_RemoteServer"), \
+             unittest.mock.patch.object(tabit.os, "chmod"), \
+             unittest.mock.patch.object(tabit.os, "unlink"), \
+             unittest.mock.patch.object(tabit.subprocess, "run", side_effect=run), \
+             unittest.mock.patch.object(tabit.GLib, "idle_add",
+                                        side_effect=lambda fn, *a: fn(*a)):
+            tabit.Tabit._remote_start(app)
+        return calls, app
+
+    def test_set_up_already_sends_nothing(self):
+        calls, app = self.start(self.MAPPED, (1, "must not run"))
+        self.assertNotIn(["tailscale", "serve", "--bg", "unix:" + self.SOCK], calls)
+        app._sudo.assert_not_called()
+        srv, ok, url, _out = app._remote_published.call_args.args
+        self.assertEqual((ok, url), (True, "https://box.tail-ex.ts.net/"))
+
+    def test_older_tailscale_needs_no_password(self):
+        calls, app = self.start({}, (0, self.SERVED))
+        self.assertIn(["tailscale", "serve", "--bg", "unix:" + self.SOCK], calls)
+        app._sudo.assert_not_called()
+        _srv, ok, url, _out = app._remote_published.call_args.args
+        self.assertTrue(ok)
+        self.assertEqual(url, "https://box.tail-ex.ts.net/")
+
+    def test_refused_asks_for_the_password_once(self):
+        calls, app = self.start({}, (1, self.REFUSED), sudo=lambda *a, **kw: self.SERVED)
+        argv, timeout = app._sudo.call_args.args
+        self.assertEqual(argv, ["tailscale", "serve", "--bg", "unix:" + self.SOCK])
+        self.assertIn("password once", app._sudo.call_args.kwargs["prompt"])
+        self.assertNotIn("%", app._sudo.call_args.kwargs["prompt"])     # sudo -p expands %
+        self.assertGreaterEqual(timeout, 60)                             # time to type it
+        self.assertEqual(app._remote_published.call_args.args[1:3],
+                         (True, "https://box.tail-ex.ts.net/"))
+        app._remote_fail.assert_not_called()
+
+    def test_cancelled_password_stops_without_retrying(self):
+        def cancel(*_a, **_kw):
+            raise RuntimeError("a password is required")
+        calls, app = self.start({}, (1, self.REFUSED), sudo=cancel)
+        _srv, detail, retry = app._remote_fail.call_args.args
+        self.assertFalse(retry)
+        self.assertIn("off and on", detail)
+        app._remote_published.assert_not_called()
+
+    def test_retry_in_the_same_on_does_not_ask_again(self):
+        calls, app = self.start({}, (1, self.REFUSED), done={"serve"})
+        app._sudo.assert_not_called()
+        _srv, detail, retry = app._remote_fail.call_args.args
+        self.assertEqual((detail, retry), (self.REFUSED, False))
+
+    def test_a_fresh_on_may_ask_again(self):
+        app = unittest.mock.Mock()
+        app._remote_steps_done = {"serve"}
+        tabit.Tabit._remote_fresh(app)
+        self.assertEqual(app._remote_steps_done, set())
+
+    def test_sudo_passes_the_prompt(self):
+        seen = []
+        with unittest.mock.patch.object(tabit.subprocess, "run",
+                                        side_effect=lambda argv, **kw: seen.append(argv) or
+                                        unittest.mock.Mock(returncode=0, stdout="ok", stderr="")):
+            app = unittest.mock.Mock()
+            app._sudo_askpass_path.return_value = None
+            tabit.Tabit._sudo(app, ["true"], 5, prompt="Say it:")
+            tabit.Tabit._sudo(app, ["true"], 5)
+        self.assertEqual(seen, [["sudo", "-A", "-p", "Say it:", "true"], ["sudo", "-A", "true"]])
+
+
 class TestTailscaleStatusRow(unittest.TestCase):
     """What Settings > Remote shows of Tailscale, and turning it on again."""
 

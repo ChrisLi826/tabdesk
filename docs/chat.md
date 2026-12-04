@@ -334,8 +334,10 @@ same as a menu in a Claude tab: a tap presses that option's number in the tab.
   full; a prompt taller than the screen says its top is cut). Tap a choice
   and **Answer**, and tabit presses the number, or the arrow keys and Enter,
   in the tab. Before every key it reads the menu again, and stops if it has
-  gone. **Skip** picks a numbered No, or presses Esc when a numbered menu has
-  no No; on a menu without numbers (the trust question) it presses nothing and
+  gone. When Claude Code counts down under a question and blocks it
+  because nobody answered in time, the card closes with "Time ran out:
+  Claude Code blocked it". **Skip** picks a numbered No, or presses Esc
+  when a numbered menu has no No; on a menu without numbers (the trust question) it presses nothing and
   leaves the menu to the tab. A menu the AI does not report as a question
   (Codex's "Update available" menu at start) shows as a card too while
   lines wait in the chat, such as a handoff after **Switch AI**: they go in

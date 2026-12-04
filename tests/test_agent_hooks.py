@@ -484,10 +484,61 @@ class TestHookBeatsScreen(unittest.TestCase):
               " Resuming it will use about 5% of your 5-hour usage limit.\n\n"
               " ❯ 1. Resume\n   2. Start a new conversation  Claude can look this one up\n\n"
               " Enter to confirm · Esc to resume\n")
+    # Unnumbered home-folder workspace trust prompt with ASCII cursor
+    TRUST_HOME = ("Accessing workspace:\n\n/home/eason\n\n"
+                  "Quick safety check: Is this a project you created or one you trust?\n\n"
+                  "Security guide\n\n"
+                  "> No, exit\n  Yes, I trust this folder\n\n"
+                  "Enter to confirm · Esc to cancel\n")
 
     def test_idle_asking_before_a_turn_is_blocked(self):
         # the screen changed after the idle hook: it is read
         self.assertEqual(self.run_update("idle", self.RESUME, pty_age=1), ("blocked", True))
+
+    def test_idle_trust_prompt_before_turn_and_sessionstart_race(self):
+        self.assertEqual(self.run_update("idle", self.TRUST_HOME, pty_age=1), ("blocked", True))
+        # SessionStart hook landed 0.2s after the trust prompt was written
+        self.assertEqual(
+            self.run_update("idle", self.TRUST_HOME, event_age=10.0, pty_age=10.2),
+            ("blocked", True),
+        )
+
+    def test_idle_sessionstart_race_reads_quiet_screen_only_once(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        old = tabit.AGENT_HOOK_DIR
+        tabit.AGENT_HOOK_DIR = d.name
+        self.addCleanup(setattr, tabit, "AGENT_HOOK_DIR", old)
+        path = os.path.join(d.name, "k1")
+        with open(path, "w") as f:
+            f.write("idle\n\n0\n\n")
+        now = time.time()
+        os.utime(path, (now - 10.0, now - 10.0))
+        import agent_status as as_
+        T = tabit.Tabit
+        got, read = [], []
+        row = types.SimpleNamespace(
+            icon_name=tabit.ICON_AI, _agent_key="k1", argv=["claude"], dead=False,
+            term=object(), agent_status="idle",
+            _agent_episode=as_.Episode(last_pty=now - 10.2),
+            _agent_display=as_.Display(ui="idle"), get_parent=lambda: object(),
+            _agent_esc_at=None, _agent_hook_busy_at=None,
+            _agent_last_pty_activity=now - 10.2)
+        app = types.SimpleNamespace(
+            _agent_status_mod=lambda: as_,
+            _term_tail_text=lambda *_a, **_k: (read.append(1), self.QUIET)[1],
+            listbox=types.SimpleNamespace(get_selected_row=lambda: None),
+            is_active=lambda: True, _AGENT_TAIL_LINES=40, _AGENT_READY_STABLE_S=1.0,
+            _AGENT_HOOK_QUIET_S=T._AGENT_HOOK_QUIET_S, _AGENT_HOOK_STALE_S=T._AGENT_HOOK_STALE_S,
+            _agent_hook_raw=T._agent_hook_raw, _agent_hook_scrolled=lambda r: False,
+            _set_agent_status=lambda r, s: got.append(s))
+        app._agent_hook_still_busy = lambda *a: T._agent_hook_still_busy(app, *a)
+        app._agent_hook_screen_says = lambda *a: T._agent_hook_screen_says(app, *a)
+        app._ai_follow_session = lambda r: None
+        T._update_agent_status(app, row)
+        T._update_agent_status(app, row)
+        self.assertEqual(got, ["idle", "idle"])
+        self.assertEqual(len(read), 1)
 
     def test_idle_with_a_changed_screen_and_no_question(self):
         self.assertEqual(self.run_update("idle", self.QUIET, pty_age=1)[0], "idle")

@@ -1598,7 +1598,7 @@ function drawOne(me, ev) {
       const card = document.querySelector(`#msgs .ask[data-rid="${CSS.escape(ev.rid)}"]`);
       const asked = me.asks.get(ev.rid);
       if (asked && ev.answers) asked.answers = ev.answers;             // a closed card still shows the picks
-      if (card) { card.dataset.verdict = ev.allow ? "Allowed" : ev.why === "answered in the tab" ? "Answered in the tab" : ev.why === "cancelled" ? "Cancelled" : ev.why === "stopped" ? "Stopped" : "Denied"; }
+      if (card) { card.dataset.verdict = ev.allow ? "Allowed" : ev.why === "answered in the tab" ? "Answered in the tab" : ev.why === "time ran out" ? "Time ran out: Claude Code blocked it" : ev.why === "cancelled" ? "Cancelled" : ev.why === "stopped" ? "Stopped" : "Denied"; }
       return null;
     }
     case "relay":

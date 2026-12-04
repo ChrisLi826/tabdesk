@@ -326,14 +326,18 @@ def hard_idle_prompt(text: str, patterns: Optional[PatternPack] = None) -> bool:
 # Claude's own question dialog: an option under the cursor and the footer
 # under the options. Narrower than the blocked pack, which also takes the
 # "accept edits on" mode line and "Do you want to …" in a reply.
-_DIALOG_CURSOR = re.compile(r"^\s*❯\s*\d+\.\s", re.M)
+_DIALOG_CURSOR = re.compile(r"^\s*[❯›>]\s*\d+\.\s", re.M)
+_DIALOG_PLAIN_CURSOR = re.compile(r"^\s*[❯›>]\s+\S", re.M)
 _DIALOG_FOOT = re.compile(r"^\s*(?:Esc to cancel|Enter to confirm)\b", re.M | re.I)
+_DIALOG_CONFIRM = re.compile(r"^\s*Enter to confirm\b", re.M | re.I)
 
 
 def dialog_open(text: str) -> bool:
     """True while a Claude Code question dialog is at the bottom."""
     bottom = bottom_text(text or "")
-    return bool(_DIALOG_CURSOR.search(bottom) and _DIALOG_FOOT.search(bottom))
+    if _DIALOG_CURSOR.search(bottom) and _DIALOG_FOOT.search(bottom):
+        return True
+    return bool(_DIALOG_PLAIN_CURSOR.search(bottom) and _DIALOG_CONFIRM.search(bottom))
 
 
 def bottom_blocked(text: str, patterns: Optional[PatternPack] = None) -> bool:

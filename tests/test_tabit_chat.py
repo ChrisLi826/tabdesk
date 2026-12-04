@@ -2557,6 +2557,55 @@ class ScreenMenuTest(Base):
                                "codex_approval_screen.txt")) as f:
             return f.read().splitlines()
 
+    def countdown_screen(self, left, cmd="rm -rf $BD/$1"):
+        return ["╭" + "─" * 40, " Bash command", "", "   " + cmd, "",
+                " Dangerous rm operation on possibly-empty variable path: $BD/$1",
+                " ⚠ Claude Code will automatically block this request in " + left
+                + ", to avoid holding", " up an unattended session",
+                " Do you want to proceed?", " ❯ 1. Yes", "   2. No", "",
+                " Esc to cancel · Tab to amend"]
+
+    def test_a_countdown_keeps_the_same_question(self):
+        # the id once changed each second: a new card each time, and
+        # Answer found "no longer open in the tab"
+        ids = {tc.screen_prompt(self.countdown_screen(t))["id"] for t in ("0:07", "0:06", "1:00")}
+        self.assertEqual(len(ids), 1)
+        other = tc.screen_prompt(self.countdown_screen("0:07", "rm -rf build"))["id"]
+        self.assertNotIn(other, ids)                        # another command is another question
+        self.screen = self.countdown_screen("0:07")
+        first = self.card()
+        self.screen = self.countdown_screen("0:06")
+        self.assertEqual(self.card(), first)                # one card, not one per second
+        self.assertEqual(len(self.chat.view()["pending"]), 1)
+        self.screen = self.countdown_screen("0:05")
+        self.assertTrue(self.chat.answer(first["rid"], True, answers={"Do you want to proceed?": "Yes"}))
+        self.assertEqual(self.keys, ["1"])
+
+    def closed_why(self, left_at_last_look):
+        said = []
+        emit = self.chat.emit
+        self.chat.emit = lambda ev: (said.append(ev), emit(ev))
+        self.screen = self.countdown_screen("0:20")
+        self.card()
+        self.screen = self.countdown_screen(left_at_last_look)
+        self.card()
+        self.status = "working"                             # the menu is gone
+        self.chat.mirror_poll()
+        return [e["why"] for e in said if e.get("t") == "answered"]
+
+    def test_a_card_whose_time_ran_out_says_so(self):
+        # Claude Code blocked it: nobody answered it in the tab
+        self.assertEqual(self.closed_why("0:03"), ["time ran out"])
+
+    def test_a_card_gone_with_time_left_was_answered_in_the_tab(self):
+        self.assertEqual(self.closed_why("0:15"), ["answered in the tab"])
+
+    def test_block_left(self):
+        self.assertEqual(tc._block_left("will automatically block this request in 1:07, to"), 67)
+        self.assertEqual(tc._block_left("will automatically block this\nrequest in 0:05"), 5)
+        self.assertIsNone(tc._block_left("Do you want to proceed?"))
+        self.assertIsNone(tc._block_left(None))
+
     def test_the_last_choice_picked_under_a_long_one(self):
         rows = [("  " + r[2:]) if r.startswith("› 1.") else
                 ("› " + r.lstrip()) if r.lstrip().startswith("3. No") else r
@@ -2726,6 +2775,44 @@ class ScreenMenuTest(Base):
         self.assertIsNone(tc.screen_prompt(None))
         self.assertEqual(tc.screen_prompt(PERMISSION_SCREEN)["numbers"], [1, 2, 3])
         self.assertIsNone(tc.screen_prompt([" ❯ a", "   b"]))          # two rows, no number, no "Enter to confirm"
+
+    def test_claude_ascii_home_trust_menu_card_and_answer(self):
+        home_trust = [
+            "",
+            "Accessing workspace:",
+            "",
+            "/home/eason",
+            "",
+            "Quick safety check: Is this a project you created or one you trust?",
+            "",
+            "Security guide",
+            "",
+            "> No, exit",
+            "  Yes, I trust this folder",
+            "",
+            "Enter to confirm · Esc to cancel",
+        ]
+        menu = tc.screen_prompt(home_trust, "claude")
+        self.assertIsNotNone(menu)
+        self.assertEqual(menu["options"], ["No, exit", "Yes, I trust this folder"])
+        self.assertEqual(menu["numbers"], [None, None])
+        self.assertEqual(menu["selected"], 0)
+        self.assertTrue(menu["question"].startswith("Quick safety check:"), menu["question"])
+
+        moved = list(home_trust)
+        moved[9] = "  No, exit"
+        moved[10] = "> Yes, I trust this folder"
+        menu2 = tc.screen_prompt(moved, "claude")
+        self.assertEqual(menu2["id"], menu["id"])
+        self.assertEqual(menu2["selected"], 1)
+
+        self.screen = home_trust
+        self.status = "blocked"
+        ev = self.card()
+        self.assertIsNotNone(ev)
+        q = ev["questions"][0]["question"]
+        self.assertTrue(self.chat.answer(ev["rid"], True, answers={q: "Yes, I trust this folder"}))
+        self.assertEqual(self.keys, ["down", "enter"])
 
 
 class TabTalkTest(Base):

@@ -1891,3 +1891,62 @@ class TestGroupColorsAndNewGroup(unittest.TestCase):
         self.assertIn("rgb000", snap["color_hex"])
         self.assertEqual(snap["color_hex"]["rgb000"], "#686868")
         self.assertNotIn("red", snap["color_hex"])
+
+
+class TestVteRangeFormat(unittest.TestCase):
+    """VTE 0.76+ get_text_range() returns (None, []); _vte_text_range uses get_text_range_format()."""
+
+    class _ModernVte:
+        def __init__(self, text):
+            self._text = text
+
+        def get_cursor_position(self):
+            return (0, 20)
+
+        def get_row_count(self):
+            return 24
+
+        def get_column_count(self):
+            return 80
+
+        def get_vadjustment(self):
+            return types.SimpleNamespace(get_lower=lambda: 0, get_value=lambda: 0)
+
+        def get_text_range_format(self, fmt, sr, sc, er, ec):
+            return (self._text, len(self._text))
+
+        def get_text_range(self, *_a):
+            return (None, [])
+
+        def get_text(self, *_a):
+            return (None, [])
+
+    def test_vte_076_readers_use_get_text_range_format(self):
+        sample = (
+            "Accessing workspace:\n/home/eason\n"
+            "> No, exit\n  Yes, I trust this folder\n"
+            "Enter to confirm · Esc to cancel\n"
+        )
+        term = self._ModernVte(sample)
+        fake_fmt = types.SimpleNamespace(TEXT=object())
+        with unittest.mock.patch.object(tabit.Vte, "Format", fake_fmt, create=True):
+            app = types.SimpleNamespace(_term_tail_text=lambda *a, **k: tabit.Tabit._term_tail_text(app, *a, **k))
+            tail = tabit.Tabit._term_tail_text(app, term, max_lines=40)
+            self.assertIn("Enter to confirm", tail)
+            hist, at_top = tabit.Tabit._term_history_text(term, below=2, back=20)
+            self.assertTrue(at_top)
+            self.assertIn("Accessing workspace:", hist)
+            cur = tabit.Tabit._remote_cursor(term, [])
+            self.assertIn("cursor", cur)
+            scr = tabit.Tabit._term_screen_text(term)
+            self.assertIn("Yes, I trust this folder", scr)
+
+    def test_legacy_vte_falls_back_to_get_text_range(self):
+        legacy = types.SimpleNamespace(
+            get_cursor_position=lambda: (0, 5),
+            get_row_count=lambda: 24,
+            get_column_count=lambda: 80,
+            get_text_range=lambda *_a: ("❯ ", None),
+        )
+        app = types.SimpleNamespace()
+        self.assertEqual(tabit.Tabit._term_tail_text(app, legacy, max_lines=40), "❯ ")

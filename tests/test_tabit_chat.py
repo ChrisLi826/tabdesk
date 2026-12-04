@@ -2814,6 +2814,59 @@ class ScreenMenuTest(Base):
         self.assertTrue(self.chat.answer(ev["rid"], True, answers={q: "Yes, I trust this folder"}))
         self.assertEqual(self.keys, ["down", "enter"])
 
+    def test_claude_footerless_auto_mode_modal_card(self):
+        modal = "\n".join([
+            "─" * 80,
+            "  Make auto mode your default permission mode?",
+            "",
+            "  Auto mode lets Claude handle permission prompts automatically. Claude checks",
+            "  each tool call for risky actions and prompt injection before executing,",
+            "  runs the ones it assesses as lower-risk, and blocks the rest.",
+            "",
+            "    Yes, set auto mode as my default permission mode",
+            "  ❯ No, keep bypass permissions",
+            "",
+        ])
+        p = tc.screen_prompt(modal.splitlines(), "claude")
+        self.assertIsNotNone(p)
+        self.assertEqual(p["question"], "Make auto mode your default permission mode?")
+        self.assertEqual(
+            p["options"],
+            ["Yes, set auto mode as my default permission mode", "No, keep bypass permissions"],
+        )
+        self.assertEqual(p["numbers"], [None, None])
+        self.assertEqual(p["selected"], 1)
+
+        moved = modal.replace(
+            "    Yes, set auto mode as my default permission mode\n  ❯ No, keep bypass permissions",
+            "  ❯ Yes, set auto mode as my default permission mode\n    No, keep bypass permissions",
+        )
+        p_yes = tc.screen_prompt(moved.splitlines(), "claude")
+        self.assertIsNotNone(p_yes)
+        self.assertEqual(p["id"], p_yes["id"])
+
+        self.screen = modal.splitlines()
+        self.status = "blocked"
+        ev = self.card()
+        self.assertIsNotNone(ev)
+        q = ev["questions"][0]["question"]
+        self.assertTrue(self.chat.answer(ev["rid"], True, answers={q: "No, keep bypass permissions"}))
+        self.assertEqual(self.keys, ["enter"])
+
+        self.keys.clear()
+        self.status = "idle"
+        self.chat.mirror_poll()
+        self.status = "blocked"
+        ev2 = self.card()
+        self.assertIsNotNone(ev2)
+        self.assertTrue(
+            self.chat.answer(ev2["rid"], True, answers={q: "Yes, set auto mode as my default permission mode"})
+        )
+        self.assertEqual(self.keys, ["up", "enter"])
+
+        self.assertIsNone(tc.screen_prompt("────\n❯ a\n  b\n────".splitlines(), "claude"))
+        self.assertIsNone(tc.screen_prompt([" ❯ a", "   b"], "claude"))
+
 
 class TabTalkTest(Base):
     """A Claude tab's reply line that starts with @name is typed into that tab."""

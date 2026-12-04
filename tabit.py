@@ -100,6 +100,41 @@ except ImportError:
     markdown_lib = None
     HAS_MARKDOWN = False
 
+
+def _vte_text_range(term, start_row, start_col, end_row, end_col):
+    """Read a row/col range from a Vte.Terminal as plain text, or None.
+
+    Prefer get_text_range_format (VTE >= 0.72): deprecated get_text_range
+    returns (None, []) on VTE 0.76+ (Ubuntu 24.04) because PyGObject passes a
+    non-NULL attributes GArray.
+    """
+    if hasattr(term, "get_text_range_format") and hasattr(Vte, "Format"):
+        try:
+            got = term.get_text_range_format(
+                Vte.Format.TEXT, start_row, start_col, end_row, end_col)
+            text = got[0] if isinstance(got, tuple) else got
+            if isinstance(text, str):
+                return text
+        except Exception:
+            pass
+    try:
+        got = term.get_text_range(start_row, start_col, end_row, end_col, None)
+        text = got[0] if isinstance(got, tuple) else got
+        if isinstance(text, str):
+            return text
+    except TypeError:
+        try:
+            got = term.get_text_range(
+                start_row, start_col, end_row, end_col, lambda *_a: True)
+            text = got[0] if isinstance(got, tuple) else got
+            if isinstance(text, str):
+                return text
+        except Exception:
+            pass
+    except Exception:
+        pass
+    return None
+
 SIDEBAR_WIDTH = 200
 # A tab counts as "stayed on" once it has been selected this long AND Ctrl is
 # no longer held: holding Ctrl through several Ctrl+PageUp/Down presses is one
@@ -406,7 +441,7 @@ DEFAULT_AI_CLIS = [
     {"cli": "agy", "try": ["-c", "--continue"]},
 ]
 # used when user types a CLI not in the list
-APP_VERSION = "v2.4.2.1"
+APP_VERSION = "v2.4.2.2"
 # Taiwan main dish of the major version + a fresh snack or drink, picked at
 # release time (no public future pool). Display: v2.0.2 · Danzai Noodles + Mango Shaved Ice
 APP_CODENAME = "Railway Bento + Bubble Tea"
@@ -5258,32 +5293,10 @@ if (data !== null) {{
         except Exception:
             end_col = 500
 
-        # Modern API — no attributes callback, works on VTE 0.72+.
-        if hasattr(term, "get_text_range_format") and hasattr(Vte, "Format"):
-            try:
-                text, _length = term.get_text_range_format(
-                    Vte.Format.TEXT, start_row, 0, end_row, end_col)
-                if text:
-                    return text
-            except Exception:
-                pass
-
-        # Older VTE fallbacks (may still work when attributes are nullable).
-        try:
-            text, _attrs = term.get_text_range(
-                start_row, 0, end_row, end_col, None)
-            if text:
-                return text
-        except TypeError:
-            try:
-                text, _attrs = term.get_text_range(
-                    start_row, 0, end_row, end_col, lambda *_a: False)
-                if text:
-                    return text
-            except Exception:
-                pass
-        except (GLib.Error, Exception):
-            pass
+        # Prefer modern get_text_range_format (VTE >= 0.72), with legacy fallback.
+        text = _vte_text_range(term, start_row, 0, end_row, end_col)
+        if text:
+            return text
         try:
             text, _attrs = term.get_text(None)
             if text:
@@ -7409,14 +7422,7 @@ if (data !== null) {{
                 end_col = max(0, int(term.get_column_count()) - 1)
             except Exception:
                 end_col = 500
-            try:
-                text, _attrs = term.get_text_range(
-                    start_row, 0, end_row, end_col, None)
-            except TypeError:
-                text, _attrs = term.get_text_range(
-                    start_row, 0, end_row, 500, lambda *_a: False)
-            except GLib.Error:
-                text = None
+            text = _vte_text_range(term, start_row, 0, end_row, end_col)
         except Exception:
             text = None
         if not text:
@@ -7866,8 +7872,18 @@ if (data !== null) {{
         ep0 = getattr(row, "_agent_episode", None)
         pty = (ep0.last_pty if ep0 is not None
                else getattr(row, "_agent_last_pty_activity", 0.0)) or 0.0
-        text = "" if (hook_raw == "idle" and pty <= getattr(
-            row, "_agent_hook_mtime", 0)) else self._term_tail_text(
+        mtime = getattr(row, "_agent_hook_mtime", 0)
+        # Skip VTE read for quiet idle tabs; if PTY activity landed right
+        # before the idle hook (e.g. SessionStart racing a startup trust
+        # prompt), check the screen once per (mtime, pty) pair.
+        idle_quiet = (
+            hook_raw == "idle"
+            and (pty <= 0
+                 or (pty <= mtime
+                     and (mtime - pty > 2.0
+                          or getattr(row, "_agent_idle_quiet_at", None) == (mtime, pty))))
+        )
+        text = "" if idle_quiet else self._term_tail_text(
             term, max_lines=self._AGENT_TAIL_LINES)
         now = time.time()
         if hook_raw == "blocked" and as_ is not None and as_.bottom_live_busy(
@@ -7886,12 +7902,14 @@ if (data !== null) {{
                     row, "asking", as_.dialog_open(text))):
             # a sub-agent asks; a Stop from an older hooks file did not know
             hook_raw = "blocked"
-        if (hook_raw == "idle" and text and as_ is not None
-                and self._agent_hook_screen_says(
-                    row, "asking", as_.dialog_open(text))):
-            # "resume this long, idle conversation?" comes before the
-            # prompt is sent, so no hook runs for it
-            hook_raw = "blocked"
+        if (hook_raw == "idle" and text and as_ is not None):
+            if self._agent_hook_screen_says(
+                    row, "asking", as_.dialog_open(text)):
+                # a menu shown before a turn starts (workspace trust,
+                # "resume this long, idle conversation?") runs no hook
+                hook_raw = "blocked"
+            elif pty <= mtime:
+                row._agent_idle_quiet_at = (mtime, pty)
         if (hook_raw == "working" and as_ is not None
                 and self._agent_hook_screen_says(
                     row, "asking", as_.dialog_open(text))):
@@ -13437,7 +13455,7 @@ if (data !== null) {{
             start = max(first, end - back + 1)
             if end < start:
                 return [], True
-            text, _attrs = term.get_text_range(start, 0, end, end_col, None)
+            text = _vte_text_range(term, start, 0, end, end_col)
         except Exception:
             return [], True
         lines = (text or "").split("\n")
@@ -13522,11 +13540,7 @@ if (data !== null) {{
             col, crow = (int(v) for v in term.get_cursor_position())
             end_col = max(0, int(term.get_column_count()) - 1)
             end_row = crow + max(16, int(term.get_row_count()))
-            try:
-                text, _attrs = term.get_text_range(crow, 0, end_row, end_col, None)
-            except TypeError:               # older VTE, as in _term_tail_text
-                text, _attrs = term.get_text_range(
-                    crow, 0, end_row, end_col, lambda *_a: False)
+            text = _vte_text_range(term, crow, 0, end_row, end_col)
         except Exception:
             return {}
         if text is None:                    # could not read: no cursor, not a wrong one
@@ -13536,7 +13550,7 @@ if (data !== null) {{
         try:
             r = crow
             while r > 0 and r > crow - 50:
-                pair, _a = term.get_text_range(r - 1, 0, r, end_col, None)
+                pair = _vte_text_range(term, r - 1, 0, r, end_col)
                 if pair is None or "\n" in pair:
                     break
                 r -= 1
@@ -18194,14 +18208,10 @@ if (data !== null) {{
             return ""
 
         def window(lo, hi):
-            try:
-                # end_col is exclusive, so it is the column count, not the
-                # last column. Off by one drops the last character of a row
-                # the text fills, which is where a long path folds.
-                got = term.get_text_range(max(0, lo), 0, hi, cols, None)
-            except (AttributeError, TypeError):
-                return ""
-            return (got[0] if isinstance(got, tuple) else got) or ""
+            # end_col is exclusive, so it is the column count, not the
+            # last column. Off by one drops the last character of a row
+            # the text fills, which is where a long path folds.
+            return _vte_text_range(term, max(0, lo), 0, hi, cols) or ""
 
         text = window(first, first + rows - 1)
         if not first <= cursor <= first + rows - 1:

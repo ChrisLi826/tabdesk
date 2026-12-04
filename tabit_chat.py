@@ -1040,6 +1040,16 @@ def transcript_events(raw, cli="claude"):
 
 
 SCREEN_ROWS = 40             # the lines of a waiting tab's screen tabit hands over
+# a menu gone with this little left on Claude's countdown: time ran out
+# (two looks apart, and a look takes a moment)
+BLOCK_NEAR = 2 * MIRROR_EVERY + 1
+
+
+def _block_left(detail):
+    """Seconds left on Claude Code's countdown under a question ("will
+    automatically block this request in 0:07"), or None when it has none."""
+    m = re.search(r"block\s+this\s+request\s+in\s+(\d+):(\d\d)", detail or "")
+    return int(m.group(1)) * 60 + int(m.group(2)) if m else None
 
 
 def screen_prompt(lines, cli="claude"):
@@ -1055,10 +1065,13 @@ def screen_prompt(lines, cli="claude"):
     rows = [x if isinstance(x, str) else "" for x in lines]
     if cli == "agy":
         return _agy_menu(rows)
-    marked = [i for i in range(len(rows) - 1, -1, -1) if re.match(r"^\s*[❯›]\s+\S", rows[i])]
-    # Codex marks its box with › too: a numbered row is the menu
+    marked = [i for i in range(len(rows) - 1, -1, -1) if re.match(r"^\s*[❯›>]\s+\S", rows[i])]
+    # Codex marks its box with › too: a numbered row is the menu (❯ or ›;
+    # agy uses > 1., handled in _agy_menu). An unnumbered Claude confirm
+    # menu ("Enter to confirm", e.g. trust) may use ❯, › or >.
     sel = next((i for i in marked if re.match(r"^\s*[❯›]\s+\d+\.\s", rows[i])),
-               next((i for i in marked if "❯" in rows[i]), None))
+               next((i for i in marked if "❯" in rows[i]
+                     or (cli == "claude" and not re.match(r"^\s*>\s+\d+\.\s", rows[i]))), None))
     if sel is None:
         return None
     ind = len(rows[sel]) - len(rows[sel].lstrip())
@@ -1078,10 +1091,10 @@ def screen_prompt(lines, cli="claude"):
         bot += 1
     picks, chosen = [], 0
     for at, r in enumerate(rows[top:bot + 1], top):
-        if picks and not other.match(r) and not re.match(r"^\s*[❯›]\s", r) and more.match(r):
+        if picks and not other.match(r) and not re.match(r"^\s*[❯›>]\s", r) and more.match(r):
             picks[-1] += " " + r.strip()
         else:
-            picks.append(re.sub(r"^\s*[❯›]?\s*", "", r).rstrip())
+            picks.append(re.sub(r"^\s*[❯›>]?\s*", "", r).rstrip())
         if at == sel:
             chosen = len(picks) - 1     # which choice, not which row: long rows take two
     numbers = []
@@ -1112,9 +1125,11 @@ def _menu_card(rows, top, picks, numbers, chosen):
     if i < 0 and len(rows) >= SCREEN_ROWS:       # it starts above what tabit gave
         detail = "… (the top is cut: open the tab to see all of it)\n" + detail
     asks = [a.strip() for a in above
-            if re.match(r"\s*(Do you want|Would you like|Do you trust|\W*Update available)", a)]
+            if re.match(r"\s*(Do you want|Would you like|Do you trust|Quick safety check:|\W*Update available)", a)]
     question = (asks[-1] if asks else above[-1].strip() if above else "The tab asks you to choose")[:200]
-    key = hashlib.md5((detail + "|".join(picks)).encode()).hexdigest()[:10]
+    # Claude counts down under the question ("... block this request in
+    # 0:07"): the same question must keep its id while the clock runs
+    key = hashlib.md5((re.sub(r"\d+:\d\d", "#", detail) + "|".join(picks)).encode()).hexdigest()[:10]
     return {"id": "scr-" + key, "question": question, "detail": detail, "options": picks,
             "numbers": numbers, "selected": chosen}
 
@@ -1944,7 +1959,12 @@ class Chat(_Log):
                      "options": [{"label": o, "description": ""} for o in sp["options"]]}]}
         for rid in asked:
             if not card or rid != card["rid"]:
-                self._unask(rid, "answered in the tab")
+                # Claude Code blocks what nobody answers in time: not an answer
+                left = asked[rid].get("left")
+                self._unask(rid, "time ran out" if left is not None and left <= BLOCK_NEAR
+                            else "answered in the tab")
+        if card and "screen" in card and card["rid"] in asked:
+            asked[card["rid"]]["left"] = _block_left(card["screen"]["detail"])
         if not card or card["rid"] in asked:
             return
         ev = {"t": "ask", "rid": card["rid"], "tool": "AskUserQuestion", "id": card["id"],
@@ -1953,6 +1973,7 @@ class Chat(_Log):
         held = {"tab": True, "input": {"questions": card["questions"]}, "suggest": None, "ev": ev}
         if "screen" in card:
             held["screen"] = card["screen"]
+            held["left"] = _block_left(card["screen"]["detail"])
         with self.cond:
             self.pending[card["rid"]] = held
         self.emit(ev)

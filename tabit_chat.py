@@ -1103,8 +1103,17 @@ def screen_prompt(lines, cli="claude"):
         numbers.append(int(m.group(1)) if m else None)
         picks[i] = (m.group(2) if m else p)[:200]
     tail = " ".join(rows[bot + 1:bot + 7])
+    below = [r.strip() for r in rows[bot + 1:]]
+    rule = any("─" * 10 in rows[i] for i in range(max(0, top - 16), top))
+    footerless_modal = (
+        rule
+        and "❯" in rows[sel]
+        and all(not b for b in below)
+        and any("─" not in rows[i] and rows[i].strip().endswith("?")
+                for i in range(max(0, top - 16), top))
+    )
     numbered = all(n is not None for n in numbers)
-    if len(picks) < 2 or not (numbered or "Enter to confirm" in tail):
+    if len(picks) < 2 or not (numbered or "Enter to confirm" in tail or footerless_modal):
         return None
     if any(re.match(r"(?:\[[ xX✓✔]\]|[☐☑])\s", p) for p in picks):
         return None
@@ -1126,6 +1135,8 @@ def _menu_card(rows, top, picks, numbers, chosen):
         detail = "… (the top is cut: open the tab to see all of it)\n" + detail
     asks = [a.strip() for a in above
             if re.match(r"\s*(Do you want|Would you like|Do you trust|Quick safety check:|\W*Update available)", a)]
+    if not asks:
+        asks = [a.strip() for a in above if a.strip().endswith("?")]
     question = (asks[-1] if asks else above[-1].strip() if above else "The tab asks you to choose")[:200]
     # Claude counts down under the question ("... block this request in
     # 0:07"): the same question must keep its id while the clock runs

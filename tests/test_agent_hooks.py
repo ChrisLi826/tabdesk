@@ -18,6 +18,7 @@ import gi
 gi.require_version("Gtk", "3.0")
 gi.require_version("Vte", "2.91")
 
+import agent_status as as_  # noqa: E402
 import tabit  # noqa: E402
 
 T = tabit.Tabit
@@ -539,6 +540,26 @@ class TestHookBeatsScreen(unittest.TestCase):
         T._update_agent_status(app, row)
         self.assertEqual(got, ["idle", "idle"])
         self.assertEqual(len(read), 1)
+
+    AUTO_MODE = "\n".join([
+        "─" * 80,
+        "  Make auto mode your default permission mode?",
+        "",
+        "  Auto mode lets Claude handle permission prompts automatically. Claude checks",
+        "  each tool call for risky actions and prompt injection before executing,",
+        "  runs the ones it assesses as lower-risk, and blocks the rest.",
+        "",
+        "    Yes, set auto mode as my default permission mode",
+        "  ❯ No, keep bypass permissions",
+        "",
+    ])
+
+    def test_idle_footerless_modal_is_blocked(self):
+        self.assertEqual(self.run_update("idle", self.AUTO_MODE, pty_age=1), ("blocked", True))
+        self.assertTrue(as_.bottom_blocked(self.AUTO_MODE))
+        self.assertFalse(as_.dialog_open(self.QUIET))
+        for screen in self.NOT_ASKING:
+            self.assertFalse(as_.dialog_open(screen), screen)
 
     def test_idle_with_a_changed_screen_and_no_question(self):
         self.assertEqual(self.run_update("idle", self.QUIET, pty_age=1)[0], "idle")

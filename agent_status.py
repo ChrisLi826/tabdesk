@@ -330,6 +330,29 @@ _DIALOG_CURSOR = re.compile(r"^\s*[❯›>]\s*\d+\.\s", re.M)
 _DIALOG_PLAIN_CURSOR = re.compile(r"^\s*[❯›>]\s+\S", re.M)
 _DIALOG_FOOT = re.compile(r"^\s*(?:Esc to cancel|Enter to confirm)\b", re.M | re.I)
 _DIALOG_CONFIRM = re.compile(r"^\s*Enter to confirm\b", re.M | re.I)
+_DIALOG_RULE = re.compile(r"^\s*─{10,}\s*$")
+_DIALOG_MODAL_PICK = re.compile(r"^\s*❯\s+\S")
+_DIALOG_MODAL_OPT = re.compile(r"^\s+\S")
+
+
+def _plain_modal_dialog(bottom: str) -> bool:
+    """True for footerless Ink confirmation modals bounded above by a rule."""
+    lines = bottom.splitlines()
+    while lines and not lines[-1].strip():
+        lines.pop()
+    end = len(lines)
+    i = end - 1
+    while i >= 0 and lines[i].strip() and not _DIALOG_RULE.match(lines[i]):
+        if not (_DIALOG_MODAL_PICK.match(lines[i]) or _DIALOG_MODAL_OPT.match(lines[i])):
+            return False
+        i -= 1
+    opts = lines[i + 1:end]
+    if len(opts) < 2 or sum(1 for ln in opts if _DIALOG_MODAL_PICK.match(ln)) != 1:
+        return False
+    rule = next((j for j in range(i - 1, -1, -1) if _DIALOG_RULE.match(lines[j])), -1)
+    if rule < 0:
+        return False
+    return any(lines[k].strip().endswith("?") for k in range(rule + 1, i + 1))
 
 
 def dialog_open(text: str) -> bool:
@@ -337,7 +360,9 @@ def dialog_open(text: str) -> bool:
     bottom = bottom_text(text or "")
     if _DIALOG_CURSOR.search(bottom) and _DIALOG_FOOT.search(bottom):
         return True
-    return bool(_DIALOG_PLAIN_CURSOR.search(bottom) and _DIALOG_CONFIRM.search(bottom))
+    if _DIALOG_PLAIN_CURSOR.search(bottom) and _DIALOG_CONFIRM.search(bottom):
+        return True
+    return _plain_modal_dialog(bottom)
 
 
 def bottom_blocked(text: str, patterns: Optional[PatternPack] = None) -> bool:
@@ -352,7 +377,7 @@ def bottom_blocked(text: str, patterns: Optional[PatternPack] = None) -> bool:
         return True
     if p.trust_confirm.search(bottom) and p.trust_choice.search(bottom):
         return True
-    return False
+    return _plain_modal_dialog(bottom)
 
 
 def gather_evidence(
